@@ -1,0 +1,5 @@
+# Loader ids are global and later-wins, so this package must not reuse the official ui-plugin-manager id.
+# The row name must equal the package name so the official client module host mounts its browser half.
+- insert:
+    - id: ui-plugin-manager-update-check
+      name: '@linxin666/dsh-client-ui-plugin-manager'

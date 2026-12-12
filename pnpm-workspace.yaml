@@ -1,0 +1,47 @@
+autoInstallPeers: false
+
+minimumReleaseAgeExclude:
+  - '@deepseek-ai/dsh-util-file-drag@0.3.0-alpha.1'
+
+overrides:
+  '@deepseek-ai/dsh-client-store': '0.3.0-alpha.1'
+  '@deepseek-ai/dsh-client-ui-primitives': '0.3.0-alpha.1'
+  '@deepseek-ai/dsh-client-ui-slots': '0.3.0-alpha.1'
+
+# Published SDK manifests omit runtime imports used by their emitted code.
+# Restore those dependencies here; the host supplies its own copies at runtime.
+packageExtensions:
+  '@deepseek-ai/dsh-client-store@0.3.0-alpha.1':
+    dependencies:
+      zustand: '~4.5.7'
+      immer: '^10.1.1'
+  '@deepseek-ai/dsh-client-ui-primitives@0.3.0-alpha.1':
+    dependencies:
+      anser: '^2.3.5'
+      clsx: '^2.0.0'
+      # Emitted code imports diff; the published manifest omits it.
+      diff: '^9.0.0'
+      katex: '^0.18.7'
+      shiki: '^4.4.3'
+      '@shikijs/langs': '^4.4.3'
+      mdast-util-from-markdown: '^2.1.0'
+      mdast-util-gfm: '^3.1.0'
+      mdast-util-math: '^3.0.0'
+      micromark-core-commonmark: '^2.0.3'
+      micromark-extension-gfm: '^3.0.0'
+      micromark-extension-math: '^3.1.0'
+      micromark-factory-space: '^2.0.1'
+      micromark-util-character: '^2.1.1'
+      micromark-util-classify-character: '^2.0.1'
+      micromark-util-decode-string: '^2.0.1'
+      micromark-util-sanitize-uri: '^2.0.1'
+      micromark-util-symbol: '^2.0.1'
+      micromark-util-types: '^2.0.2'
+      # Emitted code imports this workspace-path helper; the published manifest omits it.
+      '@deepseek-ai/dsh-util-workspace-path': '0.3.0-alpha.1'
+      # Emitted code imports this code-language helper; the published manifest omits it.
+      '@deepseek-ai/dsh-util-code-language': '0.3.0-alpha.1'
+      # Emitted code imports this file-drag helper; the published manifest omits it.
+      '@deepseek-ai/dsh-util-file-drag': '0.3.0-alpha.1'
+      # Emitted code imports simple-icons for markdown link glyphs; the published manifest omits it.
+      simple-icons: '16.31.0'
