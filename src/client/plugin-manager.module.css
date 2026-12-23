@@ -238,12 +238,116 @@
   max-width: min(440px, 60vw);
   max-height: 320px;
   overflow: auto;
-  padding: 12px;
+  padding: 0 12px 12px;
+  scroll-padding-top: 44px;
   border: 1px solid var(--dsw-alias-border-l1);
   border-radius: 10px;
   background: var(--dsw-alias-bg-layer-2);
   box-shadow: var(--dsw-shadow-lv3, 0 8px 24px rgb(0 0 0 / 14%));
   text-align: left;
+}
+
+/* The workspace header shares the desktop drag region and has a fixed single-row height. */
+[data-plugin-toolbar] > .mount {
+  margin-left: 0;
+  -webkit-app-region: no-drag;
+}
+
+[data-plugin-toolbar] .toolbar {
+  gap: var(--plugin-header-action-gap, 12px);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.toolbar > .toolbarButton svg {
+  display: none;
+}
+
+[data-plugin-toolbar] .toolbar > .toolbarButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  box-sizing: border-box;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--dsw-radius-md, 8px);
+}
+
+[data-plugin-toolbar] .toolbar > .toolbarButton svg {
+  display: block;
+}
+
+[data-plugin-toolbar] .toolbarSummary {
+  height: 32px;
+  max-width: min(220px, 18cqw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+[data-plugin-toolbar] .panel {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-height: min(320px, 100dvh - 72px);
+}
+
+@container (width < 760px) {
+  /* Anchor the flyout to the sticky bar so native actions cannot push it past the left edge. */
+  [data-plugin-toolbar] > .mount,
+  [data-plugin-toolbar] .toolbar {
+    position: static;
+  }
+
+  [data-plugin-toolbar] .panel {
+    right: 16px;
+    box-sizing: border-box;
+    min-width: min(260px, 100cqw);
+    max-width: min(440px, 100cqw);
+  }
+
+  [data-plugin-toolbar] .toolbar > .toolbarButton {
+    width: 32px;
+    padding: 0;
+  }
+
+  [data-plugin-toolbar] .toolbar > .toolbarButton span {
+    display: none;
+  }
+}
+
+@container (width < 440px) {
+  [data-plugin-toolbar] .toolbar {
+    gap: 4px;
+  }
+
+  [data-plugin-toolbar] .toolbarSummary span {
+    display: none;
+  }
+
+  [data-plugin-toolbar] .toolbarSummary::after {
+    content: attr(data-available);
+    display: inline-block;
+    min-width: 20px;
+  }
+}
+
+.panelHeader {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 -12px;
+  padding: 6px 8px 6px 12px;
+  background: var(--dsw-alias-bg-layer-2);
+}
+
+.panelClose {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  font-size: 20px;
 }
 
 .panelActions {

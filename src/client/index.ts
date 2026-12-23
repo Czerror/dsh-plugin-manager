@@ -336,7 +336,7 @@ export function apply(ctx: ClientContext): void {
     console.warn('plugin-manager: bridging the official plugin faces failed', error)
   }
 
-  // The page has no heading-adjacent slot, so mount into its heading and rebuild translate on locale changes.
+  // The page has no batch action slot, so mount into its header and rebuild translate on locale changes.
   ctx.effect(() => {
     try {
       return mountPluginListToolbar({

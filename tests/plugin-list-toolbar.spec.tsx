@@ -103,6 +103,26 @@ describe('checking every installed plugin', () => {
     expect(document.querySelector('[data-update-all]')).toBeNull()
   })
 
+  it('keeps the result closed if the user dismisses it during a new check', async () => {
+    let finish!: (rows: PluginUpdateItem[]) => void
+    const recheck = new Promise<PluginUpdateItem[]>(resolve => { finish = resolve })
+    const checkUpdates = vi.fn(() => recheck).mockResolvedValueOnce([thirdParty])
+    renderToolbar(face({ checkUpdates }))
+    const check = screen.getByRole('button', { name: t('checkUpdates') })
+    fireEvent.click(check)
+    const summary = await screen.findByRole('button', { name: t('updatesAvailable', { count: '1' }) })
+    fireEvent.click(summary)
+
+    fireEvent.click(check)
+    fireEvent.click(summary)
+    fireEvent.click(screen.getByRole('button', { name: t('close') }))
+    finish([])
+
+    await screen.findByRole('button', { name: t('noUpdates') })
+    expect(summary.getAttribute('aria-expanded')).toBe('false')
+    expect(screen.queryByRole('group', { name: t('updatesPanelTitle') })).toBeNull()
+  })
+
   it('user sees the host reason when a check fails', async () => {
     // Given the host refuses the check
     renderToolbar(face({ checkUpdates: vi.fn(async () => { throw new Error('registry unreachable') }) }))
@@ -114,10 +134,31 @@ describe('checking every installed plugin', () => {
     await waitFor(() => {
       expect(document.querySelector('[data-update-error]')?.textContent).toContain('registry unreachable')
     })
+    fireEvent.click(screen.getByRole('button', { name: t('close') }))
+    expect(screen.queryByRole('group', { name: t('updatesPanelTitle') })).toBeNull()
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: t('checkUpdates') }))
   })
 })
 
 describe('updating every third-party plugin', () => {
+  it('closes and reopens the result without retrying or forgetting a refused update', async () => {
+    const updateAll = vi.fn(async () => batch([], [refused(thirdParty.id, 'incompatible version')]))
+    renderToolbar(face({ checkUpdates: async () => [thirdParty], updateAll }))
+    fireEvent.click(screen.getByRole('button', { name: t('checkUpdates') }))
+    fireEvent.click(await screen.findByRole('button', { name: t('updateAll', { count: '1' }) }))
+    const failure = t('updateFailedRow', { reason: 'incompatible version' })
+    await screen.findByText(failure)
+
+    fireEvent.click(screen.getByRole('button', { name: t('close') }))
+    const summary = screen.getByRole('button', { name: t('updatesAvailable', { count: '1' }) })
+    expect(document.activeElement).toBe(summary)
+    expect(summary.getAttribute('aria-expanded')).toBe('false')
+    expect(screen.queryByText(failure)).toBeNull()
+    fireEvent.click(summary)
+    expect(screen.getByText(failure)).toBeTruthy()
+    expect(updateAll).toHaveBeenCalledTimes(1)
+  })
+
   it('user applies every applicable row in one run', async () => {
     // Given two third-party updates and one shipped package
     const updateAll = vi.fn(async (ids: string[]) => batch(ids.map(id => applied(id, '1.1.0'))))

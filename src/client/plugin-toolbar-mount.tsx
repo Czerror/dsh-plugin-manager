@@ -1,4 +1,4 @@
-// The official page has no heading-adjacent slot, so this mounts a sibling React root in the Installed heading.
+// The official page has no batch action slot, so this mounts a sibling React root in its toolbar or legacy Installed heading.
 
 import { createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -22,7 +22,8 @@ export function toolbarSeat(): HTMLElement | undefined {
   const page = document.querySelector('[data-plugin-panel]')
   const group = page?.querySelector('[data-plugin-group="bundles"]')
   const head = group?.firstElementChild
-  return head instanceof HTMLElement ? head : undefined
+  if (head instanceof HTMLElement) return head
+  return page?.querySelector<HTMLElement>('[data-plugin-toolbar]') ?? undefined
 }
 
 export function mountPluginListToolbar(options: PluginToolbarMountOptions): () => void {
@@ -45,7 +46,13 @@ export function mountPluginListToolbar(options: PluginToolbarMountOptions): () =
       container.remove()
       return
     }
-    if (container.parentElement !== seat) seat.append(container)
+    // Two mounts can subscribe before the page exists; only one may claim its first position.
+    if (container.parentElement !== seat && seat.querySelector(TOOLBAR_MOUNT_SELECTOR)) return
+    if (seat.hasAttribute('data-plugin-toolbar')) {
+      if (seat.firstElementChild !== container) seat.prepend(container)
+    } else if (container.parentElement !== seat) {
+      seat.append(container)
+    }
   }
   place()
 

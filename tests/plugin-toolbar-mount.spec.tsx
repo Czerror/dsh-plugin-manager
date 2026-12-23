@@ -58,6 +58,53 @@ async function mountedToolbar(): Promise<Element | null> {
 }
 
 describe('toolbar placement', () => {
+  it('keeps update actions before Refresh and Add across workspace redraws and navigation', async () => {
+    const page = document.createElement('section')
+    page.setAttribute('data-plugin-panel', '')
+    const actions = document.createElement('div')
+    actions.setAttribute('data-plugin-toolbar', '')
+    actions.innerHTML = '<button>Refresh</button><button>Add plugin</button>'
+    page.append(actions)
+    document.body.append(page)
+    const dispose = mountPluginListToolbar(options())
+    try {
+      const toolbar = await mountedToolbar()
+      expect(actions.firstElementChild?.matches(TOOLBAR_MOUNT_SELECTOR)).toBe(true)
+      expect(toolbar?.querySelector('[data-update-restart]')?.textContent).toBe(en.restartNow)
+      toolbar?.querySelector<HTMLButtonElement>('[data-update-check]')?.click()
+      await vi.waitFor(() => { expect(actions.querySelector('[data-update-panel]')?.textContent).toContain(en.noUpdates) })
+
+      actions.prepend(document.createElement('span'))
+      await vi.waitFor(() => { expect(actions.firstElementChild?.contains(toolbar)).toBe(true) })
+      page.remove()
+      await vi.waitFor(() => { expect(actions.querySelector(TOOLBAR_MOUNT_SELECTOR)).toBeNull() })
+      const rebuilt = actions.cloneNode(true)
+      page.replaceChildren(rebuilt)
+      document.body.append(page)
+      await vi.waitFor(() => { expect(rebuilt.firstChild?.contains(toolbar)).toBe(true) })
+      expect(document.querySelectorAll(TOOLBAR_MOUNT_SELECTOR)).toHaveLength(1)
+      const native = page.querySelectorAll('[data-plugin-toolbar] > button')
+      expect(Array.from(native, button => button.textContent)).toEqual(['Refresh', 'Add plugin'])
+    } finally {
+      dispose()
+    }
+    expect(page.querySelector(TOOLBAR_MOUNT_SELECTOR)).toBeNull()
+  })
+
+  it('shows only one set of actions when both mounts precede opening Plugins', async () => {
+    const first = mountPluginListToolbar(options())
+    const second = mountPluginListToolbar(options())
+    try {
+      document.body.innerHTML = '<section data-plugin-panel><div data-plugin-toolbar></div></section>'
+      await mountedToolbar()
+      expect(document.querySelectorAll(TOOLBAR_MOUNT_SELECTOR)).toHaveLength(1)
+      expect(document.querySelectorAll('[data-update-check]')).toHaveLength(1)
+    } finally {
+      first()
+      second()
+    }
+  })
+
   it('user finds the toolbar in the Installed heading', async () => {
     // Given the official Plugins page list view
     const { head } = pluginPage()

@@ -53,7 +53,10 @@ export function PluginListToolbar(props: PluginListToolbarProps) {
   const [failures, setFailures] = useState<{ id: string; error: string }[]>([])
   const [cursor, setCursor] = useState<{ name: string; index: number; total: number } | undefined>(undefined)
   const [error, setError] = useState<string | undefined>(undefined)
-  const [open, setOpen] = useState(false)
+  const [panel, setPanel] = useState<'closed' | 'opening' | 'open'>('closed')
+  const open = panel === 'open'
+  const checkButton = useRef<HTMLButtonElement>(null)
+  const summaryButton = useRef<HTMLButtonElement>(null)
   // A synchronous guard prevents same-frame double activation.
   const busyRef = useRef(false)
 
@@ -64,16 +67,23 @@ export function PluginListToolbar(props: PluginListToolbarProps) {
   useEffect(() => {
     if (!open) return
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') setOpen(false)
+      if (event.key === 'Escape') setPanel('closed')
     }
     window.addEventListener('keydown', onKey)
     return () => { window.removeEventListener('keydown', onKey) }
   }, [open])
 
+  const closePanel = (): void => {
+    setPanel('closed')
+    const trigger = summaryButton.current ?? checkButton.current
+    trigger?.focus()
+  }
+
   const onCheck = (): void => {
     if (busyRef.current) return
     busyRef.current = true
     setPhase('checking')
+    if (!open) setPanel('opening')
     setError(undefined)
     // Re-read ignore rules so the per-plugin block and toolbar stay consistent.
     setIgnored(loadIgnoredUpdates())
@@ -84,11 +94,11 @@ export function PluginListToolbar(props: PluginListToolbarProps) {
       setRestartRequired([])
       setFailures([])
       setChecked(true)
-      setOpen(true)
     }).catch(reason => {
       setError(t('failed', { reason: messageOf(reason) }))
-      setOpen(true)
     }).finally(() => {
+      // A recheck must not reopen a panel the user dismissed while waiting.
+      setPanel(current => current === 'opening' ? 'open' : current)
       busyRef.current = false
       setPhase('idle')
     })
@@ -138,11 +148,22 @@ export function PluginListToolbar(props: PluginListToolbarProps) {
     'data-update-toolbar': true,
   } as const
 
+  const checkLabel = phase === 'checking' ? t('checking') : t('checkUpdates')
+  const checkContent = (
+    <>
+      <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+        <circle cx="6.5" cy="6.5" r="5" />
+        <path d="m10 10 4.5 4.5M4 6.5l1.7 1.7L9 5" />
+      </svg>
+      <span>{checkLabel}</span>
+    </>
+  )
+
   if (!isLoopback) {
     return (
       <div className={css.toolbar} {...shellProps} data-state="local-only">
-        <button type="button" className={css.toolbarButton} disabled title={t('localOnlyBody')}>
-          {t('checkUpdates')}
+        <button type="button" className={css.toolbarButton} disabled title={t('localOnlyBody')} aria-label={checkLabel}>
+          {checkContent}
         </button>
       </div>
     )
@@ -166,20 +187,24 @@ export function PluginListToolbar(props: PluginListToolbarProps) {
 
   return (
     <div className={css.toolbar} {...shellProps} data-state={phase} aria-busy={busy}>
-      <button type="button" className={css.toolbarButton} data-update-check disabled={busy} onClick={onCheck}>
-        {phase === 'checking' ? t('checking') : t('checkUpdates')}
+      <button ref={checkButton} type="button" className={css.toolbarButton} data-update-check disabled={busy} onClick={onCheck} aria-label={checkLabel} title={checkLabel}>
+        {checkContent}
       </button>
 
       {checked && (
         <button
           type="button"
           className={css.toolbarSummary}
+          ref={summaryButton}
           data-update-summary
+          title={summary}
+          aria-label={summary}
+          data-available={remaining}
           data-pending={pending.length}
           aria-expanded={open}
-          onClick={() => setOpen(!open)}
+          onClick={() => setPanel(open ? 'closed' : 'open')}
         >
-          {summary}
+          <span>{summary}</span>
         </button>
       )}
 
@@ -187,16 +212,32 @@ export function PluginListToolbar(props: PluginListToolbarProps) {
         type="button"
         className={applied.length > 0 ? `${css.toolbarButton} ${css.primary}` : css.toolbarButton}
         data-update-restart
+        aria-label={t('restartNow')}
         data-restart-pending={applied.length}
         disabled={busy}
         title={t('reloadHint')}
         onClick={reloadPage}
       >
-        {t('restartNow')}
+        <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+          <path d="M8 1.5V8M4.5 3.5a6 6 0 1 0 7 0" />
+        </svg>
+        <span>{t('restartNow')}</span>
       </button>
 
       {open && (
         <div className={css.panel} data-update-panel role="group" aria-label={t('updatesPanelTitle')}>
+          <div className={css.panelHeader}>
+            <strong className={css.title}>{t('updatesPanelTitle')}</strong>
+            <button
+              type="button"
+              className={`${css.toolbarButton} ${css.panelClose}`}
+              aria-label={t('close')}
+              title={t('close')}
+              onClick={closePanel}
+            >
+              <span aria-hidden="true">×</span>
+            </button>
+          </div>
           {errorLine}
           {applied.length > 0 && (
             <p className={css.ok} data-update-applied>
