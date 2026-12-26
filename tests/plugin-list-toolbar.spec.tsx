@@ -58,8 +58,12 @@ function renderToolbar(injected: ReturnType<typeof face>): HTMLElement {
   return container.querySelector('[data-update-toolbar]') as HTMLElement
 }
 
-function summaryText(): string {
-  return document.querySelector('[data-update-summary]')?.textContent ?? ''
+function expectOnlyActions() {
+  const toolbar = document.querySelector('[data-update-toolbar]')!
+  expect([...toolbar.children].filter(el => !el.hasAttribute('data-update-panel'))).toEqual([
+    toolbar.querySelector('[data-update-check]'), toolbar.querySelector('[data-update-restart]'),
+  ])
+  expect(toolbar.querySelector('[title]')).toBeNull()
 }
 
 function listedRows(): string[] {
@@ -80,7 +84,8 @@ describe('update toolbar gating', () => {
     // Then the only control is the disabled check button, explained in place
     expect(toolbar.getAttribute('data-state')).toBe('local-only')
     expect(check.disabled).toBe(true)
-    expect(check.getAttribute('title')).toBe(t('localOnlyBody'))
+    expect(check.getAttribute('aria-description')).toBe(t('localOnlyBody'))
+    expect(check.hasAttribute('title')).toBe(false)
     expect(screen.queryByRole('button', { name: t('restartNow') })).toBeNull()
   })
 })
@@ -156,7 +161,7 @@ describe('navigation while an operation is active', () => {
 })
 
 describe('checking every installed plugin', () => {
-  it('user sees the third-party count and only the third-party rows', async () => {
+  it('keeps the third-party count and rows inside the host popup only', async () => {
     // Given an installed set with one third-party and one shipped package
     const injected = face({ checkUpdates: vi.fn(async () => [thirdParty, official]) })
     renderToolbar(injected)
@@ -164,10 +169,33 @@ describe('checking every installed plugin', () => {
     // When the user checks for updates
     fireEvent.click(screen.getByRole('button', { name: t('checkUpdates') }))
 
-    // Then the summary counts the third-party update and the flyout lists only it
-    await waitFor(() => { expect(summaryText()).toBe(t('updatesAvailable', { count: '1' })) })
+    // Then only the flyout counts and lists the third-party update; the toolbar stays unchanged.
+    const all = await screen.findByRole('button', { name: t('updateAll', { count: '1' }) })
+    expect(all.closest('[data-update-panel]')?.getAttribute('data-menu-material')).toBe('translucent')
+    expectOnlyActions()
     expect(listedRows()).toEqual(['dsh-usage'])
     expect(document.querySelector('[data-update-row="dsh-usage"]')?.getAttribute('data-compatible')).toBe('yes')
+    fireEvent.pointerDown(document.body)
+    expect(document.querySelector('[data-update-panel]')).toBeNull()
+    expectOnlyActions()
+  })
+
+  it('uses the host tooltip for the reload hint without adding a toolbar child', () => {
+    // jsdom has no layout engine; the real Tooltip still owns the portal and its lifecycle.
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+    try {
+      renderToolbar(face())
+      const restart = screen.getByRole('button', { name: t('restartNow') })
+      fireEvent.pointerEnter(restart, { pointerType: 'pen' })
+      const tip = screen.getByRole('tooltip', { hidden: true })
+      expect(tip.textContent).toBe(t('reloadHint'))
+      expect(tip.parentElement).toBe(document.body)
+      expectOnlyActions()
+      fireEvent.pointerLeave(restart)
+      expect(tip.isConnected).toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('user is told when nothing needs updating', async () => {
@@ -179,7 +207,7 @@ describe('checking every installed plugin', () => {
     const restart = screen.getByRole('button', { name: t('restartNow') })
     fireEvent.click(check)
 
-    // Then the summary reports the latest version and no bulk action is offered
+    // Then the result panel alone reports the latest version and no bulk action is offered
     expect((await screen.findByText(t('noUpdates'))).closest('[data-update-panel]')).not.toBeNull()
     expect(check.nextElementSibling).toBe(restart)
     expect(document.querySelector('[data-update-summary]')).toBeNull()
@@ -197,8 +225,9 @@ describe('checking every installed plugin', () => {
     renderToolbar(face({ checkUpdates }))
     const check = screen.getByRole('button', { name: t('checkUpdates') })
     fireEvent.click(check)
-    const summary = await screen.findByRole('button', { name: t('updatesAvailable', { count: '1' }) })
-    fireEvent.click(summary)
+    await screen.findByText(thirdParty.id)
+    fireEvent.click(screen.getByRole('button', { name: t('close') }))
+    expectOnlyActions()
 
     fireEvent.click(check)
     expect(screen.getByRole('status').textContent).toBe(t('checking'))
@@ -330,6 +359,7 @@ describe('updating every third-party plugin', () => {
     const check = screen.getByRole('button', { name: t('checkUpdates') })
     fireEvent.click(check)
     fireEvent.click(await screen.findByRole('button', { name: t('updateAll', { count: '1' }) }))
+    fireEvent.pointerDown(document.body)
     const status = screen.getByRole('status')
     expect(status.closest('[data-update-panel]')).not.toBeNull()
     expect(status.textContent).toBe(t('updatingAll', { name: thirdParty.id, index: '1', total: '1' }))
@@ -338,21 +368,26 @@ describe('updating every third-party plugin', () => {
     expect(screen.queryByRole('status')).toBeNull()
   })
 
-  it('closes and reopens the result without retrying or forgetting a refused update', async () => {
+  it('returns focus to Check and checks once more without retrying a refused write', async () => {
     const updateAll = vi.fn(async () => batch([], [refused(thirdParty.id, 'incompatible version')]))
-    renderToolbar(face({ checkUpdates: async () => [thirdParty], updateAll }))
+    const checkUpdates = vi.fn(async () => [thirdParty])
+    renderToolbar(face({ checkUpdates, updateAll }))
     fireEvent.click(screen.getByRole('button', { name: t('checkUpdates') }))
     fireEvent.click(await screen.findByRole('button', { name: t('updateAll', { count: '1' }) }))
+    fireEvent.pointerDown(document.body)
     const failure = t('updateFailedRow', { reason: 'incompatible version' })
     await screen.findByText(failure)
 
     fireEvent.click(screen.getByRole('button', { name: t('close') }))
-    const summary = screen.getByRole('button', { name: t('updatesAvailable', { count: '1' }) })
-    expect(document.activeElement).toBe(summary)
-    expect(summary.getAttribute('aria-expanded')).toBe('false')
+    const check = screen.getByRole('button', { name: t('checkUpdates') })
+    expect(document.activeElement).toBe(check)
+    expect(check.getAttribute('aria-expanded')).toBe('false')
+    expectOnlyActions()
     expect(screen.queryByText(failure)).toBeNull()
-    fireEvent.click(summary)
-    expect(screen.getByText(failure)).toBeTruthy()
+    fireEvent.click(check)
+    await screen.findByText(thirdParty.id)
+    expect(checkUpdates).toHaveBeenCalledTimes(2)
+    expect(screen.queryByText(failure)).toBeNull()
     expect(updateAll).toHaveBeenCalledTimes(1)
   })
 
@@ -468,7 +503,7 @@ describe('updating every third-party plugin', () => {
     expect(listedRows()).toEqual(['dsh-usage'])
     expect(document.querySelector('[data-update-applied]')?.textContent)
       .toBe(t('updateAllPartial', { done: '1', failed: '1' }))
-    expect(summaryText()).toBe(t('updatesAvailable', { count: '1' }))
+    expectOnlyActions()
     expect(document.querySelector('[data-update-error]')).toBeNull()
     expect(document.querySelector('[data-update-restart]')?.getAttribute('data-restart-pending')).toBe('1')
   })
@@ -491,7 +526,10 @@ describe('updating every third-party plugin', () => {
     expect(listedRows()).toEqual(['dsh-usage', 'dsh-weather'])
     expect(document.querySelector('[data-update-applied]')).toBeNull()
     expect(document.querySelector('[data-update-restart]')?.getAttribute('data-restart-pending')).toBe('0')
-    expect(summaryText()).toBe(t('updatesAvailable', { count: '2' }))
+    expectOnlyActions()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expectOnlyActions()
+    expect(document.querySelector('[data-update-panel]')).toBeNull()
   })
 
   it('user sees an update that landed but needs a restart named, while the run carries on', async () => {

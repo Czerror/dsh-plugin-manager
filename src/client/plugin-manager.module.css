@@ -205,46 +205,39 @@
   opacity: 0.55;
 }
 
-.toolbarButton:focus-visible,
-.toolbarSummary:focus-visible {
+.toolbarButton:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 2px;
-}
-
-.toolbarSummary {
-  font: inherit;
-  cursor: pointer;
-  border: 0;
-  padding: 3px 2px;
-  color: var(--dsw-alias-label-secondary);
-  background: none;
-}
-
-.toolbarSummary:hover {
-  color: var(--dsw-alias-label-primary);
 }
 
 /* Keep flyouts inside the list column so the page scroll container does not clip them. */
 .panel {
   position: absolute;
-  top: calc(100% + 6px);
+  top: calc(100% + 4px);
   right: 0;
-  z-index: 40;
+  z-index: 100;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: max-content;
+  min-width: min(260px, 100vw - 24px);
+  max-width: min(440px, 100vw - 24px);
+  max-height: min(320px, 100dvh - 72px);
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+  box-shadow: var(--dsw-elevation-prominent);
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.panelBody {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  width: max-content;
-  min-width: 260px;
-  max-width: min(440px, 60vw);
-  max-height: 320px;
   overflow: auto;
   padding: 0 12px 12px;
-  scroll-padding-top: 44px;
-  border: 1px solid var(--dsw-alias-border-l1);
-  border-radius: 10px;
-  background: var(--dsw-alias-bg-layer-2);
-  box-shadow: var(--dsw-shadow-lv3, 0 8px 24px rgb(0 0 0 / 14%));
-  text-align: left;
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
 }
 
 /* The workspace header shares the desktop drag region and has a fixed single-row height. */
@@ -278,19 +271,6 @@
   display: block;
 }
 
-[data-plugin-toolbar] .toolbarSummary {
-  height: 32px;
-  max-width: min(220px, 18cqw);
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-[data-plugin-toolbar] .panel {
-  white-space: normal;
-  overflow-wrap: anywhere;
-  max-height: min(320px, 100dvh - 72px);
-}
-
 @container (width < 760px) {
   /* Anchor the flyout to the sticky bar so native actions cannot push it past the left edge. */
   [data-plugin-toolbar] > .mount,
@@ -300,9 +280,8 @@
 
   [data-plugin-toolbar] .panel {
     right: 16px;
-    box-sizing: border-box;
-    min-width: min(260px, 100cqw);
-    max-width: min(440px, 100cqw);
+    min-width: min(260px, 100cqw, 100vw - 32px);
+    max-width: min(440px, 100cqw, 100vw - 32px);
   }
 
   [data-plugin-toolbar] .toolbar > .toolbarButton {
@@ -319,27 +298,13 @@
   [data-plugin-toolbar] .toolbar {
     gap: 4px;
   }
-
-  [data-plugin-toolbar] .toolbarSummary span {
-    display: none;
-  }
-
-  [data-plugin-toolbar] .toolbarSummary::after {
-    content: attr(data-available);
-    display: inline-block;
-    min-width: 20px;
-  }
 }
 
 .panelHeader {
-  position: sticky;
-  top: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin: 0 -12px;
   padding: 6px 8px 6px 12px;
-  background: var(--dsw-alias-bg-layer-2);
 }
 
 .panelClose {
@@ -354,6 +319,10 @@
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.panelActions:empty {
+  display: none;
 }
 
 .panelList {

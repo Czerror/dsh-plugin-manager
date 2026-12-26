@@ -1,6 +1,7 @@
 // The official page checks one bundle at a time; this provides the list-level check, update and restart flow.
 
 import { useEffect, useRef, useState } from 'react'
+import { MenuSurface, Tooltip, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { PluginBatchUpdateResult, PluginUpdateItem, PluginUpdateOutcome, UpdateCursor } from '../core/protocol.ts'
 import { partitionUpdates, thirdPartyUpdates, updateKey } from '../core/updates.ts'
@@ -37,12 +38,13 @@ export function PluginListToolbar(props: PluginListToolbarProps) {
   const [cursor, setCursor] = useState<UpdateCursor>()
   const [open, setOpen] = useState(false)
   const checkButton = useRef<HTMLButtonElement>(null)
-  const summaryButton = useRef<HTMLButtonElement>(null)
+  const toolbar = useRef<HTMLDivElement>(null)
   const { busy: action, busyRef, error, run } = useUpdateAction(isLoopback, () => {
     setRows([])
     setCursor(undefined)
     setOpen(false)
   })
+  useDismissOnOutsidePointer(toolbar, open && action !== 'update', setOpen)
   const phase = action === 'check' ? 'checking' : action === 'update' ? 'updating' : 'idle'
 
   const { visibleRows, ignoredRows, pending } = partitionUpdates(rows, ignored)
@@ -58,8 +60,7 @@ export function PluginListToolbar(props: PluginListToolbarProps) {
 
   function closePanel(): void {
     setOpen(false)
-    const trigger = summaryButton.current ?? checkButton.current
-    trigger?.focus()
+    checkButton.current?.focus()
   }
 
   const onCheck = (): void => {
@@ -137,162 +138,149 @@ export function PluginListToolbar(props: PluginListToolbarProps) {
   if (!isLoopback) {
     return (
       <div className={css.toolbar} {...shellProps} data-state="local-only">
-        <button type="button" className={css.toolbarButton} disabled title={t('localOnlyBody')} aria-label={checkLabel}>
-          {checkContent}
-        </button>
+        <Tooltip label={t('localOnlyBody')} side="bottom" portal>
+          <button type="button" className={css.toolbarButton} disabled aria-description={t('localOnlyBody')} aria-label={checkLabel}>
+            {checkContent}
+          </button>
+        </Tooltip>
       </div>
     )
   }
 
   const busy = phase !== 'idle'
-  const remaining = visibleRows.length
   const resultLabel = failures.size > 0
     ? t('updateAllPartial', { done: String(appliedCount), failed: String(failures.size) })
     : t('updateAllDone')
-  const summary = remaining > 0
-    ? t('updatesAvailable', { count: String(remaining) })
-    : failures.size > 0 || appliedCount > 0
-      ? resultLabel
-      : ignoredRows.length > 0 ? t('ignoredUpdates', { count: String(ignoredRows.length) }) : undefined
   const progress = cursor === undefined
     ? t(phase === 'checking' ? 'checking' : 'updating')
     : t('updatingAll', { name: cursor.id, index: String(cursor.index), total: String(cursor.total) })
 
   return (
-    <div className={css.toolbar} {...shellProps} data-state={phase} aria-busy={busy}>
-      <button ref={checkButton} type="button" className={css.toolbarButton} data-update-check disabled={busy} onClick={onCheck} aria-expanded={open} aria-label={checkLabel} title={checkLabel}>
-        {checkContent}
-      </button>
-      <button
-        type="button"
-        className={appliedCount > 0 ? `${css.toolbarButton} ${css.primary}` : css.toolbarButton}
-        data-update-restart
-        aria-label={t('restartNow')}
-        data-restart-pending={appliedCount}
-        disabled={busy}
-        title={t('reloadHint')}
-        onClick={reloadPage}
-      >
-        <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
-          <path d="M8 1.5V8M4.5 3.5a6 6 0 1 0 7 0" />
-        </svg>
-        <span>{t('restartNow')}</span>
-      </button>
-
-      {summary !== undefined && (
+    <div ref={toolbar} className={css.toolbar} {...shellProps} data-state={phase} aria-busy={busy}>
+      <Tooltip label={checkLabel} side="bottom" portal disabled={open}>
+        <button ref={checkButton} type="button" className={css.toolbarButton} data-update-check disabled={busy} onClick={onCheck} aria-expanded={open} aria-label={checkLabel}>
+          {checkContent}
+        </button>
+      </Tooltip>
+      <Tooltip label={t('reloadHint')} side="bottom" portal>
         <button
           type="button"
-          className={css.toolbarSummary}
-          ref={summaryButton}
-          data-update-summary
-          title={summary}
-          aria-label={summary}
-          data-available={remaining}
-          data-pending={pending.length}
-          aria-expanded={open}
-          onClick={() => setOpen(!open)}
+          className={appliedCount > 0 ? `${css.toolbarButton} ${css.primary}` : css.toolbarButton}
+          data-update-restart
+          aria-label={t('restartNow')}
+          data-restart-pending={appliedCount}
+          disabled={busy}
+          onClick={reloadPage}
         >
-          <span>{summary}</span>
+          <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+            <path d="M8 1.5V8M4.5 3.5a6 6 0 1 0 7 0" />
+          </svg>
+          <span>{t('restartNow')}</span>
         </button>
-      )}
+      </Tooltip>
 
       {open && (
-        <div className={css.panel} data-update-panel role="group" aria-label={t('updatesPanelTitle')}>
+        <MenuSurface className={css.panel} data-update-panel role="group" aria-label={t('updatesPanelTitle')}>
           <div className={css.panelHeader}>
             <strong className={css.title}>{t('updatesPanelTitle')}</strong>
-            <button
-              type="button"
-              className={`${css.toolbarButton} ${css.panelClose}`}
-              aria-label={t('close')}
-              title={t('close')}
-              onClick={closePanel}
-            >
-              <span aria-hidden="true">×</span>
-            </button>
+            <Tooltip label={t('close')} side="top" portal>
+              <button
+                type="button"
+                className={`${css.toolbarButton} ${css.panelClose}`}
+                aria-label={t('close')}
+                onClick={closePanel}
+              >
+                <span aria-hidden="true">×</span>
+              </button>
+            </Tooltip>
           </div>
-          {busy && <p className={css.hint} role="status">{progress}</p>}
-          {error !== undefined && <p className={css.error} role="alert" data-update-error>{t('failed', { reason: error })}</p>}
-          {appliedCount > 0 && <p className={css.ok} data-update-applied>{resultLabel}</p>}
-          {restartRequired.length > 0 && (
-            <ul className={css.restartRequired} data-update-restart-required>
-              {restartRequired.map(item => (
-                <li key={item.id} className={css.panelRow} data-update-restart-row={item.id}>
-                  <span className={css.panelName}>{item.id}</span>
-                  <span className={css.restartRequiredLine}>{t('updateRestartRequired', { version: item.version })}</span>
-                </li>
-              ))}
-            </ul>
-          )}
-          {!busy && summary === undefined && error === undefined && <p className={css.hint} role="status">{t('noUpdates')}</p>}
-          {visibleRows.length > 0 && (
-            <ul className={css.panelList}>
-              {visibleRows.map(row => {
-                const gate = dshGateOf(row)
-                const failure = failures.get(row.id)
-                return (
-                  <li key={row.id} className={css.panelRow} data-update-row={row.id} data-compatible={gate === 'open' ? 'yes' : 'no'}>
-                    <span className={css.panelName}>{row.id}</span>
-                    <span className={css.panelVersion}>{migrationText(row, t) ?? `${row.current} → ${row.latest}`}</span>
-                    {gate === 'open' ? null : (
-                      <span className={css.compatBlocked} data-update-row-compat-reason={gate}>
-                        {compatibilityText(row, gate, t)}
-                      </span>
-                    )}
-                    {failure === undefined ? null : (
-                      <span className={css.compatBlocked} data-update-row-error={failure.id}>
-                        {t('updateFailedRow', { reason: failure.error ?? t('updateFailedUnknown') })}
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      className={`${css.toolbarButton} ${css.rowAction}`}
-                      data-update-ignore={row.id}
-                      disabled={busy}
-                      onClick={() => { onIgnore(row) }}
-                    >
-                      {t('ignoreUpdate')}
-                    </button>
-                  </li>
-                )
-              })}
-            </ul>
-          )}
-          {ignoredRows.length > 0 && (
-            <div data-ignored-updates>
-              <p className={css.hint}>{t('ignoredUpdates', { count: String(ignoredRows.length) })}</p>
-              <ul className={css.panelList}>
-                {ignoredRows.map(row => (
-                  <li key={row.id} className={css.panelRow} data-ignored-update-row={row.id}>
-                    <span className={css.panelName}>{row.id}</span>
-                    <span className={css.panelVersion}>{migrationText(row, t) ?? `${row.current} → ${row.latest}`}</span>
-                    <button
-                      type="button"
-                      className={`${css.toolbarButton} ${css.rowAction}`}
-                      data-update-restore={row.id}
-                      disabled={busy}
-                      onClick={() => { onRestore(row) }}
-                    >
-                      {t('restoreUpdate')}
-                    </button>
+          <div className={css.panelBody}>
+            {busy && <p className={css.hint} role="status">{progress}</p>}
+            {error !== undefined && <p className={css.error} role="alert" data-update-error>{t('failed', { reason: error })}</p>}
+            {appliedCount > 0 && <p className={css.ok} data-update-applied>{resultLabel}</p>}
+            {restartRequired.length > 0 && (
+              <ul className={css.restartRequired} data-update-restart-required>
+                {restartRequired.map(item => (
+                  <li key={item.id} className={css.panelRow} data-update-restart-row={item.id}>
+                    <span className={css.panelName}>{item.id}</span>
+                    <span className={css.restartRequiredLine}>{t('updateRestartRequired', { version: item.version })}</span>
                   </li>
                 ))}
               </ul>
+            )}
+            {!busy && !rows.length && !appliedCount && !failures.size && error === undefined && <p className={css.hint} role="status">{t('noUpdates')}</p>}
+            {visibleRows.length > 0 && (
+              <ul className={css.panelList}>
+                {visibleRows.map(row => {
+                  const gate = dshGateOf(row)
+                  const failure = failures.get(row.id)
+                  return (
+                    <li key={row.id} className={css.panelRow} data-update-row={row.id} data-compatible={gate === 'open' ? 'yes' : 'no'}>
+                      <span className={css.panelName}>{row.id}</span>
+                      <span className={css.panelVersion}>{migrationText(row, t) ?? `${row.current} → ${row.latest}`}</span>
+                      {gate === 'open' ? null : (
+                        <span className={css.compatBlocked} data-update-row-compat-reason={gate}>
+                          {compatibilityText(row, gate, t)}
+                        </span>
+                      )}
+                      {failure === undefined ? null : (
+                        <span className={css.compatBlocked} data-update-row-error={failure.id}>
+                          {t('updateFailedRow', { reason: failure.error ?? t('updateFailedUnknown') })}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className={`${css.toolbarButton} ${css.rowAction}`}
+                        data-update-ignore={row.id}
+                        disabled={busy}
+                        onClick={() => { onIgnore(row) }}
+                      >
+                        {t('ignoreUpdate')}
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+            {ignoredRows.length > 0 && (
+              <div data-ignored-updates>
+                <p className={css.hint}>{t('ignoredUpdates', { count: String(ignoredRows.length) })}</p>
+                <ul className={css.panelList}>
+                  {ignoredRows.map(row => (
+                    <li key={row.id} className={css.panelRow} data-ignored-update-row={row.id}>
+                      <span className={css.panelName}>{row.id}</span>
+                      <span className={css.panelVersion}>{migrationText(row, t) ?? `${row.current} → ${row.latest}`}</span>
+                      <button
+                        type="button"
+                        className={`${css.toolbarButton} ${css.rowAction}`}
+                        data-update-restore={row.id}
+                        disabled={busy}
+                        onClick={() => { onRestore(row) }}
+                      >
+                        {t('restoreUpdate')}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <div className={css.panelActions}>
+              {pending.length > 0 && (
+                <button type="button" className={`${css.button} ${css.primary}`} data-update-all disabled={busy} onClick={onUpdateAll}>
+                  {phase === 'updating' ? t('updating') : t('updateAll', { count: String(pending.length) })}
+                </button>
+              )}
+              {appliedCount > 0 && (
+                <Tooltip label={t('reloadHint')} side="top" portal>
+                  <button type="button" className={`${css.button} ${css.primary}`} data-update-panel-restart disabled={busy} onClick={reloadPage}>
+                    {t('restartNow')}
+                  </button>
+                </Tooltip>
+              )}
             </div>
-          )}
-          <div className={css.panelActions}>
-            {pending.length > 0 && (
-              <button type="button" className={`${css.button} ${css.primary}`} data-update-all disabled={busy} onClick={onUpdateAll}>
-                {phase === 'updating' ? t('updating') : t('updateAll', { count: String(pending.length) })}
-              </button>
-            )}
-            {appliedCount > 0 && (
-              <button type="button" className={`${css.button} ${css.primary}`} data-update-panel-restart disabled={busy} title={t('reloadHint')} onClick={reloadPage}>
-                {t('restartNow')}
-              </button>
-            )}
+            <p className={css.hint}>{t('thirdPartyOnly')}</p>
           </div>
-          <p className={css.hint}>{t('thirdPartyOnly')}</p>
-        </div>
+        </MenuSurface>
       )}
     </div>
   )
