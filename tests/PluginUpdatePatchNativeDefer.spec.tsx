@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { ComponentProps } from 'react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { subscribeBodyInvalidations } from '../src/client/body-mutations.ts'
 import { en, type PluginManagerKey } from '../src/client/locales.ts'
 import { IGNORED_UPDATES_STORAGE_KEY } from '../src/client/ignored-updates.ts'
 import {
@@ -52,6 +53,24 @@ const injected: PluginUpdatePatchInjected = {
 }
 
 describe('official native versions section deferral', () => {
+  it('shares one body observer and yields to a late native versions section', async () => {
+    const observe = vi.spyOn(MutationObserver.prototype, 'observe')
+    const off = subscribeBodyInvalidations(() => {})
+    try {
+      render(<PluginUpdatePatch {...injected as ComponentProps<typeof PluginUpdatePatch>} subject={subject} t={t} />)
+      expect(observe.mock.calls.filter(([target]) => target === document.body)).toHaveLength(1)
+      const native = document.createElement('section')
+      native.setAttribute('data-plugin-versions', '')
+      document.body.append(native)
+      await waitFor(() => { expect(document.querySelector('[data-update-patch]')).toBeNull() })
+      native.remove()
+      await screen.findByRole('button', { name: t('checkUpdates') })
+    } finally {
+      off()
+      observe.mockRestore()
+    }
+  })
+
   it('user opening a registry bundle page with official data-plugin-versions sees no duplicate check-for-updates section', () => {
     // Given an official plugin detail page that already renders its native versions section
     const nativeVersions = document.createElement('section')

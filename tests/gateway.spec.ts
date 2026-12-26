@@ -302,6 +302,36 @@ const REAL_DUMP = [
 ].join('\n')
 
 describe('composedEntryIdsOf', () => {
+  it('reads reordered keys and inline comments across complete layers', () => {
+    const dump = [
+      '- name: bundle',
+      '  id: "outer" # live',
+      '  group: true',
+      '  config: [{ name: child, id: nested }]',
+      '---',
+      "- id: 'quoted' # live too",
+      '  config: { value: !!js flag }',
+      '- id: plain # still live',
+    ].join('\r\n')
+    expect(composedEntryIdsOf(dump)).toEqual(new Set(['outer', 'nested', 'quoted', 'plain']))
+  })
+
+  it.each([
+    '- id: [broken',
+    '---\n- id: [broken',
+    '---\nunexpected: document',
+    '- name: missing-id',
+    '- id: 12',
+    '- id: ""',
+    '- id: bad\uFFFD',
+    '- id: !!js expression',
+    '- id: bundle\n  group: "true"',
+    '- id: bundle\n  group: true\n  config: { id: hidden }',
+    '- id: bundle\n  group: true\n  config: [{ id: child }, { name: missing-id }]',
+  ])('never authorizes pruning from a partial dump ending with %s', suffix => {
+    expect(composedEntryIdsOf(`- id: live\n${suffix}\n`)).toBeUndefined()
+  })
+
   it('operator: reads the composed entry ids of a real profile dump', () => {
     // Given the CLI's own composed dump for a profile whose patch overrides
     // When the entry ids are read from it

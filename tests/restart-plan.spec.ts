@@ -144,6 +144,10 @@ describe('restart planning', () => {
     expect(plan).toEqual({ mode: 'shell' })
   })
 
+  it('keeps a system service manual even with a terminal attached', () => {
+    expect(planRestart(facts({ systemd: { unit: 'dsh-web.service', scope: 'system' } }))).toEqual({ mode: 'manual' })
+  })
+
   it('operator on a system-scope service: nothing is restarted', () => {
     // Given a service the system manager owns, which this process cannot ask
     const launch = facts({ interactive: false, systemd: { unit: 'dsh-web.service', scope: 'system' } })

@@ -1,3 +1,5 @@
+import type { ChildProcess } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -125,6 +127,90 @@ describe('spawn failure settlement', () => {
     // Then the probe degrades to 'no official channels' instead of throwing
     expect(official).toBe(false)
     expect(uncaught).toEqual([])
+  })
+})
+
+describe('CLI timeout and settlement', () => {
+  beforeEach(() => { vi.useFakeTimers() })
+  afterEach(() => { vi.useRealTimers() })
+
+  function fakeChild() {
+    return Object.assign(new EventEmitter() as ChildProcess, { kill: vi.fn(), unref: vi.fn() })
+  }
+
+  it('escalates once and releases a stuck child even if close never arrives', async () => {
+    const child = fakeChild()
+    const destroy = vi.fn()
+    Object.assign(child, { stdout: { destroy }, stderr: { destroy } })
+    const output = createOutputCapture(4096)
+    const settled = vi.fn()
+    void awaitCliExit(child, output, 100).then(settled)
+    await vi.advanceTimersByTimeAsync(100)
+    expect(child.kill).toHaveBeenCalledTimes(1)
+    expect(settled).not.toHaveBeenCalled()
+    await vi.runAllTimersAsync()
+    expect(child.kill.mock.calls).toEqual([[], ['SIGKILL']])
+    expect(settled).toHaveBeenCalledWith(SPAWN_FAILURE_EXIT_CODE)
+    expect(output.read()).toContain('超时')
+    expect(child.unref).toHaveBeenCalledOnce()
+    expect(destroy).toHaveBeenCalledTimes(2)
+    expect(child.listenerCount('close')).toBe(0)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('does not accept exit zero or escalate after a synchronous timeout close', async () => {
+    const child = fakeChild()
+    child.kill.mockImplementation(() => child.emit('close', 0))
+    const result = awaitCliExit(child, createOutputCapture(4096), 100)
+    await vi.runAllTimersAsync()
+    expect(await result).toBe(SPAWN_FAILURE_EXIT_CODE)
+    expect(child.kill).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('does not signal a CLI that exited while an inherited pipe was still open', async () => {
+    const child = Object.assign(fakeChild(), { exitCode: 0 })
+    const result = awaitCliExit(child, createOutputCapture(4096), 100)
+    await vi.runAllTimersAsync()
+    expect(await result).toBe(SPAWN_FAILURE_EXIT_CODE)
+    expect(child.kill).not.toHaveBeenCalled()
+    expect(child.unref).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the first failure and cancels the timer before a late close', async () => {
+    const child = fakeChild()
+    const output = createOutputCapture(4096)
+    const result = awaitCliExit(child, output, 100)
+    child.emit('error', new Error('spawn refused'))
+    child.emit('close', 0)
+    expect(await result).toBe(SPAWN_FAILURE_EXIT_CODE)
+    expect(output.read()).toContain('spawn refused')
+    expect(child.listenerCount('close')).toBe(0)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('still escalates if SIGTERM throws, and stops waiting on SIGKILL close', async () => {
+    const child = fakeChild()
+    child.kill.mockImplementationOnce(() => { throw new Error('EPERM') })
+      .mockImplementationOnce(() => child.emit('close', null))
+    const output = createOutputCapture(4096)
+    const result = awaitCliExit(child, output, 100)
+    await vi.runAllTimersAsync()
+    expect(await result).toBe(SPAWN_FAILURE_EXIT_CODE)
+    expect(child.kill).toHaveBeenLastCalledWith('SIGKILL')
+    expect(output.read()).toContain('EPERM')
+    expect(child.unref).not.toHaveBeenCalled()
+  })
+
+  it('observes a guarded spawn failure even when the caller attaches late', async () => {
+    const child = guardSpawnFailure(fakeChild())
+    child.emit('error', Object.assign(new Error('ENOENT'), { syscall: 'spawn dsh' }))
+    const output = createOutputCapture(4096)
+    const result = awaitCliExit(child, output, 100)
+    child.emit('close', 0)
+    expect(await result).toBe(SPAWN_FAILURE_EXIT_CODE)
+    expect(output.read()).toContain('ENOENT')
+    expect(vi.getTimerCount()).toBe(0)
   })
 })
 

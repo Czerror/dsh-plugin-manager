@@ -42,6 +42,8 @@ interface Case {
   publish: boolean
   desktopArgv: boolean
   realizeProfile: boolean
+  onRegister?: (path: string) => void
+  onDispose?: (path: string) => void
 }
 
 async function applyOn(shape: Case): Promise<string[]> {
@@ -74,8 +76,12 @@ async function applyOn(shape: Case): Promise<string[]> {
       },
       webServer: {
         register: (route: WebRoute) => {
+          shape.onRegister?.(route.path)
           registered.set(route.path, route)
-          return () => { registered.delete(route.path) }
+          return () => {
+            registered.delete(route.path)
+            shape.onDispose?.(route.path)
+          }
         },
       },
     } as unknown as Context
@@ -103,12 +109,45 @@ async function applyOn(shape: Case): Promise<string[]> {
     else process.env.XDG_CONFIG_HOME = saved.xdg
     if (saved.desktopDefault === undefined) delete process.env.DSH_DESKTOP_DEFAULT_PROFILE
     else process.env.DSH_DESKTOP_DEFAULT_PROFILE = saved.desktopDefault
-    for (const disposer of disposers.reverse()) disposer()
-    rmSync(home, { recursive: true, force: true })
+    try {
+      const results = await Promise.allSettled(disposers.reverse().map(async dispose => dispose()))
+      const failure = results.find(result => result.status === 'rejected')
+      if (failure) throw failure.reason
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
   }
 }
 
 describe('plugin-manager host half on the packaged Desktop launcher', () => {
+  it('rolls back only registered routes on a collision and allows the next apply', async () => {
+    const registered: string[] = []
+    const released: string[] = []
+    const desktop = { publish: true, desktopArgv: true, realizeProfile: true }
+    await expect(applyOn({
+      ...desktop,
+      onRegister(path) {
+        if (registered.length === 3) throw new Error('duplicate route')
+        registered.push(path)
+      },
+      onDispose: path => released.push(path),
+    })).rejects.toThrow('duplicate route')
+    expect(released.sort()).toEqual(registered.sort())
+    expect(await applyOn(desktop)).toEqual(ROUTES)
+  })
+
+  it('releases every route even when a disposer fails', async () => {
+    const released: string[] = []
+    await expect(applyOn({
+      publish: true, desktopArgv: true, realizeProfile: true,
+      onDispose(path) {
+        released.push(path)
+        if (released.length === 1) throw new Error('route cleanup failed')
+      },
+    })).rejects.toThrow('route cleanup failed')
+    expect(released.sort()).toEqual(ROUTES)
+  })
+
   it('operator: registers every gateway route from the published launched profile', async () => {
     // Given the packaged Desktop argv and the profileContext the runtime publishes
     // When the host half applies

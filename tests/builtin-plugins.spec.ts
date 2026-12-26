@@ -175,6 +175,13 @@ describe('remote answer shapes', () => {
 })
 
 describe('change result reading', () => {
+  it.each([null, 'unknown', true, {}])('rejects an invalid application %j in either carrier', application => {
+    const result = { application }
+    for (const raw of [result, { ok: true, value: result }]) {
+      expect(readChangeResult(raw)).toEqual({ ok: false, code: 'operation-error' })
+    }
+  })
+
   it('user sees an applied write as a success in both carriers', () => {
     // Given the same applied result with and without the envelope
     const enveloped = { ok: true, value: { changed: true, application: 'applied' } }

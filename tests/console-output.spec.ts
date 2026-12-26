@@ -33,6 +33,18 @@ describe('decodeConsoleBytes (issue #1600)', () => {
 })
 
 describe('createOutputCapture (issue #1600)', () => {
+  it('marks a valid-looking tail as truncated only after the byte budget is exceeded', () => {
+    const tail = Buffer.from('- id: live\n')
+    const capture = createOutputCapture(tail.length)
+    capture.push(tail)
+    expect(capture.trimmed()).toBe(false)
+    capture.push(tail)
+    expect(capture.read()).toBe(tail.toString())
+    expect(capture.trimmed()).toBe(true)
+    capture.push(Buffer.from('\n'))
+    expect(capture.trimmed()).toBe(true)
+  })
+
   it('restores a multi-byte character split across two reads', () => {
     const capture = createOutputCapture(4096)
     capture.push(GBK_MESSAGE.subarray(0, 5))

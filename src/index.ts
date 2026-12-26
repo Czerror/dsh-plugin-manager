@@ -45,23 +45,32 @@ function applyImpl(ctx: Context): void {
   const installAnchor = launchedInstallAnchor(launched)
 
   ctx.effect(() => {
-    const disposers = makeGatewayRoutes({ facts, gateway, cliAvailable, installAnchor })
-      .map(route => ctx.webServer.register(route))
-    return () => {
-      for (const dispose of disposers) dispose()
+    const disposers: Array<() => void> = []
+    const release = (errors: unknown[] = []): void => {
+      for (const dispose of disposers.splice(0).reverse()) {
+        try { dispose() } catch (error) { errors.push(error) }
+      }
+      if (errors.length === 1) throw errors[0]
+      if (errors.length) throw new AggregateError(errors, 'plugin-manager: gateway cleanup failed')
     }
-  }, 'plugin-manager: gateway routes')
+    try {
+      for (const route of makeGatewayRoutes({ facts, gateway, cliAvailable, installAnchor })) {
+        disposers.push(ctx.webServer.register(route))
+      }
 
-  // Renamed bundle rows leave stale profile names; repair them after composition settles.
-  ctx.effect(() => {
-    const timer = setTimeout(() => {
-      void gateway.repairProfileRowNames().then((repaired) => {
-        if (repaired.length === 0) return
-        console.warn('[plugin-manager] 已修复 profile 中失效的行名：' + repaired.map(row => `${row.id}（${row.from} → ${row.to}）`).join('、'))
-      }).catch((error: unknown) => {
-        console.error('[plugin-manager] profile 行名修复失败：' + (error instanceof Error ? error.message : String(error)))
-      })
-    }, 1500)
-    return () => { clearTimeout(timer) }
-  }, 'plugin-manager: stale row name repair')
+      // Renamed bundle rows leave stale profile names; repair them after composition settles.
+      const timer = setTimeout(() => {
+        void gateway.repairProfileRowNames().then((repaired) => {
+          if (repaired.length === 0) return
+          console.warn('[plugin-manager] 已修复 profile 中失效的行名：' + repaired.map(row => `${row.id}（${row.from} → ${row.to}）`).join('、'))
+        }).catch((error: unknown) => {
+          console.error('[plugin-manager] profile 行名修复失败：' + (error instanceof Error ? error.message : String(error)))
+        })
+      }, 1500)
+      disposers.push(() => clearTimeout(timer))
+    } catch (error) {
+      release([error])
+    }
+    return () => release()
+  }, 'plugin-manager: gateway routes')
 }

@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { PluginUpdateItem } from '../src/core/protocol.ts'
 import { isUpdateIgnored } from '../src/core/updates.ts'
 import {
@@ -51,6 +51,18 @@ describe('exact-version ignored updates', () => {
     // Then only the first valid occurrence remains
     expect(loadIgnoredUpdates()).toEqual([{ id: 'dsh-a', version: '0.0.2' }])
     localStorage.setItem(IGNORED_UPDATES_STORAGE_KEY, '{broken')
+    expect(loadIgnoredUpdates()).toEqual([])
+  })
+
+  it('keeps failed browser writes for this session and recovers when storage is available', () => {
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => { throw new Error('quota') } })
+    try {
+      const ignored = rememberIgnoredUpdate([], item)
+      expect(loadIgnoredUpdates()).toEqual(ignored)
+    } finally {
+      vi.unstubAllGlobals()
+      saveIgnoredUpdates([])
+    }
     expect(loadIgnoredUpdates()).toEqual([])
   })
 

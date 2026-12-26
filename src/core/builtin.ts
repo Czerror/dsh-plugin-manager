@@ -117,7 +117,8 @@ export function readRemoteAnswer<T>(raw: unknown): RemoteAnswer<T> {
   if (typeof raw === 'object' && raw !== null && typeof (raw as { ok?: unknown }).ok === 'boolean') {
     const envelope = raw as { ok: boolean; value?: T; error?: { code?: string } }
     if (envelope.ok) return { ok: true, value: envelope.value as T }
-    return { ok: false, code: envelope.error?.code }
+    const code = envelope.error?.code
+    return { ok: false, code: typeof code === 'string' ? code : undefined }
   }
   return { ok: true, value: raw as T }
 }
@@ -145,9 +146,13 @@ export function readChangeResult(raw: unknown): ChangeOutcome {
   if (!answer.ok) return { ok: false, code: answer.code ?? 'operation-error' }
   const result = answer.value
   const application = result?.application
-  if (application === undefined) return { ok: false, code: 'operation-error' }
   if (application === 'failed' || application === 'cancelled') {
-    return { ok: false, code: result.error?.code ?? application }
+    const code = result.error?.code
+    return { ok: false, code: typeof code === 'string' ? code : application }
   }
-  return { ok: true, application, restartReason: result.restartReason }
+  if (application !== 'applied' && application !== 'overridden' && application !== 'restart-required') {
+    return { ok: false, code: 'operation-error' }
+  }
+  const restartReason = result.restartReason
+  return { ok: true, application, restartReason: typeof restartReason === 'string' ? restartReason : undefined }
 }

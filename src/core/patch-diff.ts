@@ -11,24 +11,23 @@ export interface LayerChange {
   to: LayerState
 }
 
-export function diffLayer(before: LayerSnapshot, after: LayerSnapshot): LayerChange[] {
-  const ids = new Set<string>()
-  for (const id of before.rows.keys()) ids.add(id)
-  for (const id of after.rows.keys()) ids.add(id)
-  for (const bundle of before.bundles) ids.add(bundle)
-  for (const bundle of after.bundles) ids.add(bundle)
+function layerStates(snapshot: LayerSnapshot): Map<string, LayerState> {
+  const states = new Map<string, LayerState>()
+  for (const id of snapshot.bundles) states.set(id, 'enabled')
+  for (const [id, enabled] of snapshot.rows) states.set(id, enabled ? 'enabled' : 'disabled')
+  return states
+}
 
-  const stateOf = (snapshot: LayerSnapshot, id: string): LayerState => {
-    const row = snapshot.rows.get(id)
-    if (row !== undefined) return row ? 'enabled' : 'disabled'
-    if (snapshot.bundles.includes(id)) return 'enabled'
-    return 'uninstalled'
-  }
+export function diffLayer(before: LayerSnapshot, after: LayerSnapshot): LayerChange[] {
+  const previous = layerStates(before)
+  const next = layerStates(after)
+  const ids = new Set(previous.keys())
+  for (const id of next.keys()) ids.add(id)
 
   const changes: LayerChange[] = []
   for (const id of ids) {
-    const from = stateOf(before, id)
-    const to = stateOf(after, id)
+    const from = previous.get(id) ?? 'uninstalled'
+    const to = next.get(id) ?? 'uninstalled'
     if (from !== to) changes.push({ id, from, to })
   }
   return changes.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)

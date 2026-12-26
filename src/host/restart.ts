@@ -3,7 +3,7 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { isSystemdUnitName, type RestartMode } from '../core/protocol.ts'
+import { isSystemdUnitName, RESTART_WAIT_MS, type RestartMode } from '../core/protocol.ts'
 import { dshHome } from './dsh-home.ts'
 
 export type { RestartMode }
@@ -99,7 +99,7 @@ export function shellRestartIsSupported(env: NodeJS.ProcessEnv): boolean {
   return env[SHELL_RESTART_CAPABILITY_ENV] === '1'
 }
 
-export const RESTART_WAIT_MS = 30_000
+export { RESTART_WAIT_MS }
 
 // Inspector and debugger arguments rebind fixed ports, so a relaunch must not repeat them.
 function isReusableExecArg(argument: string): boolean {
@@ -113,6 +113,7 @@ export function planRestart(facts: RestartFacts): RestartPlan {
   }
   // systemd owns the process tree, and only its unprivileged user manager may restart this unit.
   if (facts.systemd?.scope === 'user') return { mode: 'systemd', unit: facts.systemd.unit }
+  if (facts.systemd?.scope === 'system') return { mode: 'manual' }
   // Non-interactive stdio implies a supervisor that owns the process, so relaunching would duplicate it.
   if (!facts.interactive) return { mode: 'manual' }
   // Without argv[0] there is no command line to re-execute.
@@ -213,6 +214,7 @@ function appendRestartLog(logPath: string, line: string): void {
 }
 
 export interface UnitRestartRuntime {
+  onFailure?: () => void
   spawn?: (executable: string, args: readonly string[], options: SpawnOptions) => ChildProcess
 }
 
@@ -246,11 +248,13 @@ export function requestUnitRestart(
     })
     // A post-spawn error event is otherwise uncaught and would take the host down.
     child.on('error', (error: Error) => {
+      runtime.onFailure?.()
       appendRestartLog(logPath, `${request} failed: ${error.message}`)
     })
     // A signal death is expected because systemctl runs inside the unit it restarts.
     child.on('exit', (code: number | null) => {
       if (code === null || code === 0) return
+      runtime.onFailure?.()
       appendRestartLog(logPath, `${request} exited with code ${code}`)
     })
     child.unref()
@@ -270,21 +274,23 @@ export function requestUnitRestart(
 
 export interface RestartRuntime {
   startHelper?: (command: RelaunchCommand) => boolean
-  requestUnit?: (unit: string) => void
+  requestUnit?: (unit: string) => boolean | void
   exit?: () => void
   schedule?: (run: () => void, delayMs: number) => void
 }
 
-export function performRestart(plan: RestartPlan, runtime: RestartRuntime = {}): RestartMode {
+export function performRestart(plan: RestartPlan, runtime: RestartRuntime = {}, onFailure?: () => void): RestartMode {
   if (plan.mode === 'manual') return 'manual'
   const schedule = runtime.schedule ?? ((run: () => void, delayMs: number) => { setTimeout(run, delayMs) })
   if (plan.mode === 'systemd') {
     // A systemd plan without its unit cannot restart anything.
     const unit = plan.unit
     if (unit === undefined) return 'manual'
-    const requestUnit = runtime.requestUnit ?? ((target: string) => { requestUnitRestart(target) })
+    const requestUnit = runtime.requestUnit ?? ((target: string) => requestUnitRestart(target, undefined, { onFailure }))
     // Answer before requesting: systemd starts stopping the unit as soon as the request is queued.
-    schedule(() => { requestUnit(unit) }, RESTART_EXIT_DELAY_MS)
+    schedule(() => {
+      if (requestUnit(unit) === false) onFailure?.()
+    }, RESTART_EXIT_DELAY_MS)
     return 'systemd'
   }
   const startHelper = runtime.startHelper ?? ((command: RelaunchCommand) => startRelaunchHelper(command))

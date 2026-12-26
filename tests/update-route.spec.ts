@@ -1,12 +1,20 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { spawnDsh } from '../src/host/cli.ts'
 import { makeGatewayRoutes, type RegistryVersionManifest } from '../src/host/routes.ts'
 import { CliGateway } from '../src/host/gateway.ts'
 import type { ProfileFacts } from '../src/host/profile.ts'
+
+vi.mock(import('../src/host/cli.ts'), async importOriginal => ({
+  ...await importOriginal(),
+  findDshBinary: () => '/fake/dsh',
+  spawnDsh: vi.fn(),
+}))
 
 function profile(spec: string, name = 'dsh-memoir', version = '1.0.0'): { facts: ProfileFacts; dir: string } {
   const dir = mkdtempSync(join(tmpdir(), 'plugin-manager-update-route-'))
@@ -54,7 +62,7 @@ function updateHandler(
   migrate = vi.fn(() => ({ jobId: 'job-1' })),
 ) {
   const lastUpdateFailed = vi.fn((_id: string, _version: string) => false)
-  const gateway = { update, migrate, lastUpdateFailed, withMutationLock: async <T>(task: () => Promise<T>) => await task() } as unknown as CliGateway
+  const gateway = { update, migrate, lastUpdateFailed, usesNativeWriter: () => false, withMutationLock: async <T>(task: () => Promise<T>) => await task() } as unknown as CliGateway
   const handler = makeGatewayRoutes({ facts, gateway, cliAvailable: () => true, fetchManifest, dshVersion })
     .find(route => route.path === '/api/plugin-manager/update')!.handler
   return { handler, update, migrate, lastUpdateFailed }
@@ -73,12 +81,165 @@ function checkUpdatesHandler(
   fetchManifest: (name: string) => Promise<RegistryVersionManifest | undefined>,
   dshVersion: () => Promise<string | undefined> = async () => undefined,
 ) {
-  const gateway = { update: vi.fn(() => ({ jobId: 'job-1' })), withMutationLock: async <T>(task: () => Promise<T>) => await task() } as unknown as CliGateway
+  const gateway = { lastUpdateFailed: () => false, usesNativeWriter: () => false, withMutationLock: async <T>(task: () => Promise<T>) => await task() } as unknown as CliGateway
   return makeGatewayRoutes({ facts, gateway, cliAvailable: () => true, fetchManifest, dshVersion })
     .find(route => route.path === '/api/plugin-manager/check-updates')!.handler
 }
 
 describe('gateway update route', () => {
+  it('does not reuse an expired host version after a failed refresh', async () => {
+    const { facts, dir } = profile('^1.0.0')
+    tempDirs.push(dir)
+    let attempt = 0
+    const spawn = vi.mocked(spawnDsh).mockImplementation(() => {
+      const stdout = new EventEmitter()
+      const child = Object.assign(new EventEmitter(), { stdout })
+      queueMicrotask(() => {
+        stdout.emit('data', Buffer.from('2.0.0'))
+        child.emit('close', ++attempt === 1 ? 0 : 1)
+      })
+      return child as unknown as ReturnType<typeof spawnDsh>
+    })
+    const gateway = {} as CliGateway
+    const handler = makeGatewayRoutes({
+      facts, gateway, cliAvailable: () => true, fetchManifest: async () => manifest('1.1.0', { engines: { dsh: '>=2' } }),
+    }).find(route => route.path.endsWith('/check-updates'))!.handler
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000)
+    try {
+      const first = response()
+      await handler(request({}), first.res)
+      expect(first.body()).toMatchObject({ updates: [{ compatible: true }] })
+      clock.mockReturnValue(302_000)
+      for (let index = 0; index < 2; index++) {
+        const next = response()
+        await handler(request({}), next.res)
+        expect(next.body()).toMatchObject({ updates: [{ compatible: false }] })
+      }
+      expect(spawn).toHaveBeenCalledTimes(2)
+    } finally {
+      clock.mockRestore()
+      spawn.mockReset()
+    }
+  })
+
+  it('resolves a shared migration target and host version once per check and snapshots both packages', async () => {
+    const id = '@linxin666/dsh-web-ui-all'
+    const target = '@linxin666/dsh-web-all'
+    const { facts, dir } = profile('^1.0.0', id)
+    tempDirs.push(dir)
+    const targetDir = join(facts.profileDir, 'node_modules', target)
+    mkdirSync(targetDir, { recursive: true })
+    writeFileSync(join(targetDir, 'package.json'), JSON.stringify({ name: target, version: '1.1.0' }))
+    writeFileSync(facts.packageJsonPath, JSON.stringify({ dependencies: { [id]: '^1.0.0', [target]: '^1.1.0' } }))
+    const fetchManifest = vi.fn(async () => manifest('1.2.0', { engines: { dsh: '>=2' } }))
+    const version = vi.fn(async () => '2.0.0')
+    const check = response()
+    await checkUpdatesHandler(facts, fetchManifest, version)(request({}), check.res)
+    expect(fetchManifest).toHaveBeenCalledExactlyOnceWith(target)
+    expect(version).toHaveBeenCalledOnce()
+    expect(check.body()).toMatchObject({ updates: [{ id: target }, { id, kind: 'migrate', target }] })
+    const single = updateHandler(facts, fetchManifest, version)
+    await single.handler(request({ id }), response().res)
+    expect(single.migrate).toHaveBeenCalledWith(id, target, '1.2.0', `${target}@1.2.0`, {
+      version: '1.0.0', spec: '^1.0.0', target: { version: '1.1.0', spec: '^1.1.0' },
+    })
+    writeFileSync(join(targetDir, 'package.json'), JSON.stringify({ name: target, version: '1.3.0' }))
+    const blocked = response()
+    await single.handler(request({ id }), blocked.res)
+    expect(blocked.status()).toBe(409)
+    expect(single.migrate).toHaveBeenCalledOnce()
+  })
+
+  it('does not migrate a registry package over a local checkout', async () => {
+    const id = '@linxin666/dsh-web-ui-all'
+    const target = '@linxin666/dsh-web-all'
+    const { facts, dir } = profile('^1.0.0', id)
+    tempDirs.push(dir)
+    const targetDir = join(facts.profileDir, 'node_modules', target)
+    mkdirSync(targetDir, { recursive: true })
+    writeFileSync(join(targetDir, 'package.json'), JSON.stringify({ name: target, version: '1.0.0' }))
+    writeFileSync(facts.packageJsonPath, JSON.stringify({ dependencies: { [id]: '^1.0.0', [target]: 'link:../checkout' } }))
+    const single = updateHandler(facts, async () => manifest('1.2.0'))
+    const blocked = response()
+    await single.handler(request({ id }), blocked.res)
+    expect(blocked.status()).toBe(409)
+    expect(single.migrate).not.toHaveBeenCalled()
+  })
+
+  it('checks peer-only requirements on the actual registry response before writing', async () => {
+    const { facts, dir } = profile('^1.0.0')
+    tempDirs.push(dir)
+    const update = vi.fn()
+    const gateway = { update, withMutationLock: async <T>(task: () => Promise<T>) => task() } as unknown as CliGateway
+    const fetch = vi.fn(async () => Response.json({ version: '1.2.0', peerDependencies: { '@deepseek-ai/dsh': '>=2' } }))
+    vi.stubGlobal('fetch', fetch)
+    try {
+      const routes = makeGatewayRoutes({ facts, gateway, cliAvailable: () => true, dshVersion: async () => '1.5.0' })
+      expect(fetch).not.toHaveBeenCalled()
+      const check = response()
+      await routes.find(route => route.path.endsWith('/check-updates'))!.handler(request({}), check.res)
+      expect(fetch).toHaveBeenCalledTimes(1)
+      expect(check.body()).toMatchObject({ updates: [{ requiresDsh: '>=2', compatible: false, hostVersion: '1.5.0' }] })
+      const apply = response()
+      await routes.find(route => route.path.endsWith('/update'))!.handler(request({ id: 'dsh-memoir' }), apply.res)
+      expect(apply.status()).toBe(412)
+      expect(update).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it.each([['1.0.0', '0.9.9', 409], ['1.0.0', '1.0.0+build', 409], ['unknown', '1.1.0', 409], ['1.0.0', 'latest', 502]] as const)(
+    'does not offer or install an unproven upgrade from %s to %s', async (current, latest, status) => {
+      const id = 'dsh-memoir'
+      const { facts, dir } = profile('^1.0.0', id, current)
+      tempDirs.push(dir)
+      const lookup = async () => manifest(latest)
+      const check = response()
+      await checkUpdatesHandler(facts, lookup)(request({}), check.res)
+      expect(check.body()).toEqual({ updates: [] })
+      const { handler, update } = updateHandler(facts, lookup)
+      const apply = response()
+      await handler(request({ id }), apply.res)
+      expect(apply.status()).toBe(status)
+      expect(update).not.toHaveBeenCalled()
+      const batch = updatesHandler(facts, lookup)
+      await batch.handler(request({ ids: [id] }), response().res)
+      expect(batch.updateAll.mock.calls[0][0]).toMatchObject([{ id, kind: 'refused' }])
+    },
+  )
+
+  it('offers the failed exact version again without reusing a previous registry lookup', async () => {
+    const id = 'dsh-memoir'
+    const { facts, dir } = profile('^1.0.0')
+    tempDirs.push(dir)
+    const fetchManifest = vi.fn(async () => manifest('1.0.0'))
+    const gateway = { lastUpdateFailed: vi.fn().mockReturnValueOnce(true).mockReturnValue(false) } as unknown as CliGateway
+    const handler = makeGatewayRoutes({ facts, gateway, cliAvailable: () => false, fetchManifest })
+      .find(route => route.path.endsWith('/check-updates'))!.handler
+    const retry = response()
+    await handler(request({}), retry.res)
+    expect(retry.body()).toEqual({ updates: [{ id, current: '1.0.0', latest: '1.0.0' }] })
+    const done = response()
+    await handler(request({}), done.res)
+    expect(done.body()).toEqual({ updates: [] })
+    expect(fetchManifest).toHaveBeenCalledTimes(2)
+  })
+
+  it('never sends an application-owned migration to the CLI', async () => {
+    const id = '@linxin666/dsh-web-ui-all'
+    const { facts, dir } = profile('^1.0.0', id)
+    tempDirs.push(dir)
+    const migrate = vi.fn()
+    const gateway = { migrate, usesNativeWriter: () => true, withMutationLock: async <T>(task: () => Promise<T>) => task() } as unknown as CliGateway
+    const handler = makeGatewayRoutes({ facts: { ...facts, desktop: true }, gateway, cliAvailable: () => true, fetchManifest: async () => manifest('1.1.0') })
+      .find(route => route.path.endsWith('/update'))!.handler
+    const apply = response()
+    await handler(request({ id }), apply.res)
+    expect(apply.status()).toBe(400)
+    expect(migrate).not.toHaveBeenCalled()
+  })
+
   it('resolves latest server-side and starts an exact npm update job', async () => {
     const { facts, dir } = profile('^1.0.0')
     tempDirs.push(dir)
@@ -89,7 +250,7 @@ describe('gateway update route', () => {
 
     expect(captured.status()).toBe(200)
     expect(captured.body()).toEqual({ jobId: 'job-1' })
-    expect(update).toHaveBeenCalledWith('dsh-memoir', '1.1.0')
+    expect(update).toHaveBeenCalledWith('dsh-memoir', '1.1.0', { version: '1.0.0', spec: '^1.0.0' })
   })
 
   it('user update check asks npm for an uncompressed registry manifest', async () => {
@@ -134,6 +295,7 @@ describe('gateway update route', () => {
       '@linxin666/dsh-web-all',
       '0.3.3',
       '@linxin666/dsh-web-all@0.3.3',
+      { version: '0.3.2', spec: '^0.3.2' },
     )
   })
 
@@ -153,6 +315,7 @@ describe('gateway update route', () => {
       '@linxin666/dsh-web-all',
       '0.3.3',
       'link:/Users/zcl/code/dsh-web/packages/dsh-web-all',
+      { version: '0.3.2', spec: 'link:/Users/zcl/code/dsh-web/packages/dsh-web-ui-all' },
     )
   })
 
@@ -225,7 +388,7 @@ describe('gateway update route', () => {
     expect(captured.status()).toBe(200)
     expect(captured.body()).toEqual({ jobId: 'job-2' })
     expect(lastUpdateFailed).toHaveBeenCalledWith('dsh-memoir', '1.1.0')
-    expect(update).toHaveBeenCalledWith('dsh-memoir', '1.1.0')
+    expect(update).toHaveBeenCalledWith('dsh-memoir', '1.1.0', { version: '1.1.0', spec: '^1.0.0' })
   })
 
   it('blocks an update whose latest version declares a newer DSH minimum', async () => {
@@ -256,7 +419,7 @@ describe('gateway update route', () => {
     await handler(request({ id: 'dsh-memoir' }), captured.res)
 
     expect(captured.status()).toBe(200)
-    expect(update).toHaveBeenCalledWith('dsh-memoir', '1.1.0')
+    expect(update).toHaveBeenCalledWith('dsh-memoir', '1.1.0', { version: '1.0.0', spec: '^1.0.0' })
   })
 
   it('reads the top-level engines.dsh fallback for the requirement', async () => {
@@ -316,7 +479,7 @@ describe('gateway update route', () => {
 
     // Then the update runs instead of being rejected as unverifiable
     expect(allowedResponse.status()).toBe(200)
-    expect(allowed.update).toHaveBeenCalledWith('dsh-memoir', '1.1.0')
+    expect(allowed.update).toHaveBeenCalledWith('dsh-memoir', '1.1.0', { version: '1.0.0', spec: '^1.0.0' })
 
     const blocked = updateHandler(facts, async () => manifest('1.1.0', { dsh: { engines: { dsh: declared } } }), async () => '0.1.0-rc.8')
     const blockedResponse = response()
@@ -349,7 +512,7 @@ describe('gateway update route', () => {
 
     // Then the requirement is satisfied by the in-process fact alone: the
     expect(captured.status()).toBe(200)
-    expect(update).toHaveBeenCalledWith('dsh-memoir', '1.1.0')
+    expect(update).toHaveBeenCalledWith('dsh-memoir', '1.1.0', { version: '1.0.0', spec: '^1.0.0' })
   })
 
   it('operator gets the update still blocked when the running installation manifest is genuinely too old', async () => {
@@ -435,7 +598,7 @@ describe('gateway update route', () => {
     await handler(request({ id: 'dsh-memoir' }), captured.res)
 
     expect(captured.status()).toBe(200)
-    expect(update).toHaveBeenCalledWith('dsh-memoir', '1.1.0')
+    expect(update).toHaveBeenCalledWith('dsh-memoir', '1.1.0', { version: '1.0.0', spec: '^1.0.0' })
   })
 })
 
@@ -558,6 +721,16 @@ describe('gateway check-updates route', () => {
     })
   })
 
+  it('reports an unavailable registry instead of announcing that all plugins are current', async () => {
+    const { facts, dir } = profile('^1.0.0')
+    tempDirs.push(dir)
+    const offline = checkUpdatesHandler(facts, async () => { throw new Error('timeout') })
+    const captured = response()
+    await offline(request({}), captured.res)
+    expect(captured.status()).toBe(503)
+    expect(captured.body()).toMatchObject({ error: expect.stringContaining('registry') })
+  })
+
   it('skips plugins without a registry manifest or without a newer version', async () => {
     const { facts, dir } = profile('^1.0.0')
     tempDirs.push(dir)
@@ -598,6 +771,20 @@ function updatesHandler(
 }
 
 describe('gateway batch update route', () => {
+  it('refuses official packages before lookup without disabling explicit single updates', async () => {
+    const id = '@deepseek-ai/dsh-example'
+    const { facts, dir } = profile('1.0.0', id)
+    tempDirs.push(dir)
+    const lookup = vi.fn(async () => manifest('1.1.0'))
+    const batch = updatesHandler(facts, lookup)
+    await batch.handler(request({ ids: [id] }), response().res)
+    expect(batch.updateAll.mock.calls[0][0]).toMatchObject([{ id, kind: 'refused' }])
+    expect(lookup).not.toHaveBeenCalled()
+    const single = updateHandler(facts, lookup)
+    await single.handler(request({ id }), response().res)
+    expect(single.update).toHaveBeenCalledOnce()
+  })
+
   it('operator: resolves every id and starts one batch job with its rows', async () => {
     // Given two installed third-party plugins, both behind the registry
     const { facts, dir } = profile('^1.0.0')
@@ -612,7 +799,7 @@ describe('gateway batch update route', () => {
     // Then one job was started with the resolved target, and no per-row refusal
     expect(captured.status()).toBe(200)
     expect(captured.body()).toEqual({ jobId: 'job-batch' })
-    expect(updateAll).toHaveBeenCalledWith([{ kind: 'apply', id: 'dsh-memoir', version: '1.1.0' }])
+    expect(updateAll).toHaveBeenCalledWith([{ kind: 'apply', id: 'dsh-memoir', version: '1.1.0', expected: { version: '1.0.0', spec: '^1.0.0' } }])
   })
 
   it('operator: answers a row that is already current as that row, not as a failed request', async () => {
@@ -663,7 +850,7 @@ describe('gateway batch update route', () => {
 
     // Then it is resolved and applied once
     expect(captured.status()).toBe(200)
-    expect(updateAll).toHaveBeenCalledWith([{ kind: 'apply', id: 'dsh-memoir', version: '1.1.0' }])
+    expect(updateAll).toHaveBeenCalledWith([{ kind: 'apply', id: 'dsh-memoir', version: '1.1.0', expected: { version: '1.0.0', spec: '^1.0.0' } }])
   })
 
   it('operator: refuses a batch with no ids, a non-string id, or more ids than the cap', async () => {

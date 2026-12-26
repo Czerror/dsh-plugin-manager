@@ -31,6 +31,20 @@ function modeHandler(official: () => Promise<boolean>, desktop = false) {
 }
 
 describe('/mode route', () => {
+  it('does not pin a failed probe for the host lifetime', async () => {
+    let attempts = 0
+    const handler = modeHandler(async () => {
+      if (++attempts === 1) throw new Error('probe failed')
+      return true
+    })
+    const failed = captureResponse()
+    await handler(loopbackGet(), failed.res)
+    expect(JSON.parse(failed.body())).toEqual({ official: false })
+    const recovered = captureResponse()
+    await handler(loopbackGet(), recovered.res)
+    expect(JSON.parse(recovered.body())).toEqual({ official: true })
+  })
+
   it('reports the official-channel verdict', async () => {
     const { res, body, status } = captureResponse()
     await modeHandler(async () => true)(loopbackGet(), res)

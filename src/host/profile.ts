@@ -1,8 +1,11 @@
 
 import { existsSync, readFileSync } from 'node:fs'
-import { copyFile, readFile, rename, writeFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, normalize, sep } from 'node:path'
+import { writeConfigAtomic } from './atomic-file.ts'
 import { resolveDshHome } from './dsh-home.ts'
+import { asJsonObject } from './http.ts'
+import { isValidNpmPackageName } from './registry.ts'
 
 // Published profile facts are foreign input: validate the name, directory and write-target patch path before use.
 export interface LaunchedProfile {
@@ -173,53 +176,60 @@ export interface ProfileManifest {
   dependencies: Record<string, string>
 }
 
-export async function readProfileManifest(packageJsonPath: string): Promise<ProfileManifest> {
-  const text = await readFile(packageJsonPath, 'utf8')
-  const parsed = JSON.parse(stripBom(text)) as {
-    dsh?: { profile?: { bundles?: unknown } }
-    dependencies?: unknown
+function manifestObject(value: unknown, field: string): Record<string, unknown> {
+  const object = asJsonObject(value)
+  if (!object) throw new Error(`plugin-manager: invalid ${field} in profile manifest`)
+  return object
+}
+
+function parseManifest(text: string) {
+  const parsed = manifestObject(JSON.parse(stripBom(text)), 'root')
+  const dsh = manifestObject(parsed.dsh === undefined ? {} : parsed.dsh, 'dsh')
+  const profile = manifestObject(dsh.profile === undefined ? {} : dsh.profile, 'dsh.profile')
+  const bundles = profile.bundles === undefined ? [] : profile.bundles
+  if (!Array.isArray(bundles) || !bundles.every(name => typeof name === 'string' && isValidNpmPackageName(name))) {
+    throw new Error('plugin-manager: invalid dsh.profile.bundles in profile manifest')
   }
-  const bundles = Array.isArray(parsed.dsh?.profile?.bundles)
-    ? parsed.dsh.profile.bundles.filter((item): item is string => typeof item === 'string')
-    : []
-  const rawDeps = parsed.dependencies
-  const dependencies: Record<string, string> = {}
-  if (typeof rawDeps === 'object' && rawDeps !== null) {
-    for (const [name, spec] of Object.entries(rawDeps)) {
-      if (typeof spec === 'string') dependencies[name] = spec
+  const raw = parsed.dependencies === undefined ? {} : manifestObject(parsed.dependencies, 'dependencies')
+  const dependencies: Record<string, string> = Object.create(null)
+  for (const [name, spec] of Object.entries(raw)) {
+    if (!isValidNpmPackageName(name) || typeof spec !== 'string') {
+      throw new Error('plugin-manager: invalid dependency in profile manifest')
     }
+    dependencies[name] = spec
   }
+  return { parsed, profile, bundles, dependencies }
+}
+
+export async function readProfileManifest(packageJsonPath: string): Promise<ProfileManifest> {
+  const { bundles, dependencies } = parseManifest(await readFile(packageJsonPath, 'utf8'))
   return { bundles, dependencies }
 }
 
 // Back up once, then write a temporary file and rename it over the target.
+async function editBundles(path: string, edit: (bundles: string[]) => string[]): Promise<void> {
+  const text = await readFile(path, 'utf8')
+  const { parsed, profile, bundles } = parseManifest(text)
+  if (profile.bundles === undefined) return
+  const next = edit(bundles.slice())
+  if (next.length === bundles.length && next.every((name, i) => name === bundles[i])) return
+  profile.bundles = next
+  await writeConfigAtomic(path, `${JSON.stringify(parsed, null, 2)}\n`, text)
+}
+
 export async function stripProfileBundles(packageJsonPath: string, names: readonly string[]): Promise<void> {
-  const text = await readFile(packageJsonPath, 'utf8')
-  const parsed = JSON.parse(stripBom(text)) as { dsh?: { profile?: { bundles?: unknown } } }
-  const profile = parsed.dsh?.profile
-  if (profile === undefined || !Array.isArray(profile.bundles)) return
-  profile.bundles = profile.bundles.filter(entry => !(typeof entry === 'string' && names.includes(entry)))
-  await copyFile(packageJsonPath, `${packageJsonPath}.bak-plugin-manager`).catch(() => {})
-  await writeFile(`${packageJsonPath}.tmp`, `${JSON.stringify(parsed, null, 2)}\n`, { mode: 0o600 })
-  await rename(`${packageJsonPath}.tmp`, packageJsonPath)
+  await editBundles(packageJsonPath, bundles => bundles.filter(name => !names.includes(name)))
 }
 
 // Preserve the bundle's layer position because it controls patch inheritance.
 export async function reorderProfileBundle(packageJsonPath: string, name: string, index: number): Promise<void> {
-  const text = await readFile(packageJsonPath, 'utf8')
-  const parsed = JSON.parse(stripBom(text)) as { dsh?: { profile?: { bundles?: unknown } } }
-  const profile = parsed.dsh?.profile
-  if (profile === undefined || !Array.isArray(profile.bundles)) return
-  const bundles = profile.bundles.filter((entry): entry is string => typeof entry === 'string')
-  const current = bundles.indexOf(name)
-  if (current >= 0) bundles.splice(current, 1)
-  const target = Math.max(0, Math.min(index, bundles.length))
-  bundles.splice(target, 0, name)
-  profile.bundles = bundles
-  await copyFile(packageJsonPath, `${packageJsonPath}.bak-plugin-manager`).catch(() => {})
-  await writeFile(`${packageJsonPath}.tmp`, `${JSON.stringify(parsed, null, 2)}
-`, { mode: 0o600 })
-  await rename(`${packageJsonPath}.tmp`, packageJsonPath)
+  if (!isValidNpmPackageName(name)) throw new Error('plugin-manager: invalid bundle name')
+  await editBundles(packageJsonPath, bundles => {
+    const current = bundles.indexOf(name)
+    if (current >= 0) bundles.splice(current, 1)
+    bundles.splice(Math.max(0, index), 0, name)
+    return bundles
+  })
 }
 
 export async function readPatchText(patchPath: string): Promise<string> {

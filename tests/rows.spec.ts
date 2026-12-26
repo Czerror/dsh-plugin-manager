@@ -114,6 +114,53 @@ describe('setRowEnabled', () => {
     expect(root.items.map(bareRowId).filter(Boolean)).toContain('llm-codex-auth')
   })
 
+  it('keeps user fields, tagged expressions and inline comments through a disable/enable cycle', () => {
+    const text = [
+      '- id: custom # local',
+      '  name: pkg',
+      '  extra: retained',
+      '  config:',
+      '    port: !!js process.env.PORT # runtime',
+      '',
+    ].join('\n')
+    const disabled = setRowEnabled(text, 'p', 'custom', 'pkg', false)
+    const enabled = setRowEnabled(disabled, 'p', 'custom', 'pkg', true)
+    expect(enabled).toContain('id: custom # local')
+    expect(enabled).toContain('extra: retained')
+    expect(enabled).toContain('port: !!js process.env.PORT # runtime')
+    expect(bareRowEnabled(parsePatch(enabled, 'p').root.items[0])).toBe(true)
+    expect(setRowEnabled(enabled, 'p', 'custom', 'pkg', true)).toBe(enabled)
+  })
+
+  it('preserves comments on the flag and leaves dynamic flags untouched', () => {
+    const text = '- id: x\n  disabled: true # user decision\n'
+    expect(setRowEnabled(text, 'p', 'x', 'x', true)).toContain('disabled: false # user decision')
+    expect(() => setRowEnabled('- id: x\n  disabled: !!js env.FLAG\n', 'p', 'x', 'x', true)).toThrow(/disabled/)
+  })
+
+  it('does not expose an earlier disabled flag when re-enabling a later override', () => {
+    const text = '- id: x\n  disabled: true\n- id: x\n  disabled: true\n'
+    const next = setRowEnabled(text, 'p', 'x', 'x', true)
+    expect(rowDefaultEnabledOf(next).get('x')).toBe(true)
+  })
+
+  it('does not rewrite an explicit user enable that already matches the request', () => {
+    const text = '- id: x\n  disabled: false\n'
+    expect(setRowEnabled(text, 'p', 'x', 'x', true)).toBe(text)
+  })
+
+  it('enables a disabled insert even if a later config-only row shares its id', () => {
+    const text = '- insert: [{ id: x, disabled: true }]\n- id: x\n  config: { value: 1 }\n'
+    const next = setRowEnabled(text, 'p', 'x', 'x', true)
+    expect(rowDefaultEnabledOf(next).get('x')).toBe(true)
+    expect(next).toContain('value: 1')
+  })
+
+  it('does not change only the first of two competing insert rows', () => {
+    const text = '- insert: [{ id: x, name: a }, { id: x, name: b }]\n'
+    expect(() => setRowEnabled(text, 'p', 'x', 'a', false)).toThrow(/x/)
+  })
+
   it('removes the override row when re-enabling', () => {
     const disabled = setRowEnabled(SAMPLE, 'p', 'x', 'x', false)
     const enabled = setRowEnabled(disabled, 'p', 'x', 'x', true)
@@ -282,6 +329,13 @@ describe('pruneOrphanRowOverrides', () => {
 })
 
 describe('repairStaleRowNames', () => {
+  it('preserves inline notes and does not replace dynamic names', () => {
+    const text = '- id: x\n  name: stale # rationale\n- id: y\n  name: !!js env.PKG\n'
+    const result = repairStaleRowNames(text, 'p', new Map([['x', 'current'], ['y', 'other']]))
+    expect(result.text).toContain('name: current # rationale')
+    expect(result.text).toContain('name: !!js env.PKG')
+  })
+
   it('operator: points a row at the package that now carries its entry id', () => {
     // Given a profile layer whose row still names the package the aggregate
     const text = [
@@ -382,6 +436,16 @@ describe('repairStaleRowNames', () => {
 })
 
 describe('declaredRowIds', () => {
+  it.each([
+    '- insert: invalid',
+    '- insert: [{ id: x }, null]',
+    '- id: x\n  group: true\n  config: {}',
+    '- id: x\n  group: true\n  config: [{ id: " " }]',
+    '- id: x\n  group: "true"',
+  ])('rejects incomplete declarations instead of authorizing pruning: %s', text => {
+    expect(() => declaredRowIds(text, 'p')).toThrow()
+  })
+
   it('operator: reports every id a layer declares, rows and insert entries alike', () => {
     // Given a bundle layer carrying an insert list, a config row of its own and
     const layer = [

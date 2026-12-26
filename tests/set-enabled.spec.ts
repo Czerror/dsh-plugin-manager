@@ -2,7 +2,8 @@ import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as state from '../src/host/state.ts'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { makeGatewayRoutes } from '../src/host/routes.ts'
 import { CliGateway } from '../src/host/gateway.ts'
@@ -148,6 +149,125 @@ afterEach(() => {
 })
 
 describe('set-enabled id space', () => {
+  it('reads and writes one custom alias without replacing the user row', async () => {
+    const { facts, dir } = makeProfile()
+    tempDirs.push(dir)
+    writeFileSync(facts.patchPath, '- id: personal\n  name: dsh-memoir\n  config: { port: !!js env.PORT } # local\n')
+    const handler = setEnabledHandler(facts)
+    for (const enabled of [false, true]) {
+      const response = captureResponse()
+      await handler(loopbackRequest({ id: 'dsh-memoir', enabled }), response.res)
+      expect(response.status()).toBe(200)
+      expect(JSON.parse(response.body()).plugin.enabled).toBe(enabled)
+      const listed = captureResponse()
+      await listHandler(facts)(loopbackRequest({}), listed.res)
+      expect(JSON.parse(listed.body()).plugins[0].enabled).toBe(enabled)
+      const patch = readFileSync(facts.patchPath, 'utf8')
+      expect(patch).toContain('id: personal')
+      expect(patch).toContain('!!js env.PORT')
+      expect(patch).toContain('# local')
+      expect(patch).not.toContain('id: memoir')
+    }
+  })
+
+  it.each(['b', 'dsh-memoir'])('does not use a sibling with the same name as an alias for %s', async id => {
+    const { facts, dir } = makeProfile()
+    tempDirs.push(dir)
+    writeFileSync(join(facts.profileDir, 'node_modules', 'dsh-memoir', 'cordis.patch.yml'),
+      '- insert: [{ id: a, name: shared }, { id: b, name: shared }]\n')
+    writeFileSync(facts.patchPath, '- id: a\n  name: shared\n  disabled: false\n')
+    const response = captureResponse()
+    await setEnabledHandler(facts)(loopbackRequest({ id, enabled: false }), response.res)
+    expect(response.status()).toBe(200)
+    expect(JSON.parse(response.body()).plugin.children).toMatchObject([
+      { id: 'a', enabled: id === 'b' }, { id: 'b', enabled: false },
+    ])
+    expect(readFileSync(facts.patchPath, 'utf8')).toContain('id: b')
+  })
+
+  it('never treats another installed package id as an unclaimed alias', async () => {
+    const { facts, dir } = makePlainProfile(['a', 'b'])
+    tempDirs.push(dir)
+    writeFileSync(facts.patchPath, '- id: a\n  name: b\n  disabled: false\n')
+    const response = captureResponse()
+    await setEnabledHandler(facts)(loopbackRequest({ id: 'b', enabled: false }), response.res)
+    expect(response.status()).toBe(200)
+    const patch = readFileSync(facts.patchPath, 'utf8')
+    expect(patch).toContain('id: a\n  name: b\n  disabled: false')
+    expect(patch).toContain('id: b')
+  })
+
+  it('does not follow a name to a duplicate alias id', async () => {
+    const { facts, dir } = makeProfile()
+    tempDirs.push(dir)
+    const original = [
+      '- id: alias', '  name: dsh-memoir',
+      '- id: alias', '  name: other', '  disabled: false',
+      '',
+    ].join('\n')
+    writeFileSync(facts.patchPath, original)
+    const response = captureResponse()
+    await setEnabledHandler(facts)(loopbackRequest({ id: 'dsh-memoir', enabled: false }), response.res)
+    expect(response.status()).toBe(200)
+    const text = readFileSync(facts.patchPath, 'utf8')
+    expect(text).toContain('name: other\n  disabled: false')
+    expect(text).toContain('id: memoir')
+  })
+
+  it('does not borrow an override for a nested group child', async () => {
+    const { facts, dir } = makeProfile()
+    tempDirs.push(dir)
+    writeFileSync(facts.patchPath, '- insert: [{ id: g, group: true, config: [{ id: nested }] }]\n- id: nested\n  name: dsh-memoir\n  disabled: false\n')
+    const response = captureResponse()
+    await setEnabledHandler(facts)(loopbackRequest({ id: 'memoir', enabled: false }), response.res)
+    expect(response.status()).toBe(200)
+    const text = readFileSync(facts.patchPath, 'utf8')
+    expect(text).toContain('id: nested\n  name: dsh-memoir\n  disabled: false')
+    expect(text).toContain('id: memoir')
+  })
+
+  it('does not write when the proposed snapshot still reports the opposite state', async () => {
+    const { facts, dir } = makeProfile()
+    tempDirs.push(dir)
+    const stale = await state.snapshotGateway(facts, '[]')
+    const snapshot = vi.spyOn(state, 'snapshotGateway').mockResolvedValueOnce(stale)
+    try {
+      const response = captureResponse()
+      await setEnabledHandler(facts)(loopbackRequest({ id: 'dsh-memoir', enabled: false }), response.res)
+      expect(response.status()).not.toBe(200)
+      expect(readFileSync(facts.patchPath, 'utf8')).toBe('# layer\n[]\n')
+      expect(existsSync(`${facts.patchPath}.bak-plugin-manager`)).toBe(false)
+    } finally {
+      snapshot.mockRestore()
+    }
+  })
+
+  it('does not change the profile when the proposed snapshot cannot be read', async () => {
+    const { facts, dir } = makeProfile()
+    tempDirs.push(dir)
+    const failed = vi.spyOn(state, 'snapshotGateway').mockRejectedValueOnce(new Error('snapshot unavailable'))
+    try {
+      const { res, status, body } = captureResponse()
+      await setEnabledHandler(facts)(loopbackRequest({ id: 'dsh-memoir', enabled: false }), res)
+      expect(status()).toBe(500)
+      expect(JSON.parse(body()).error).toContain('snapshot unavailable')
+      expect(readFileSync(facts.patchPath, 'utf8')).toBe('# layer\n[]\n')
+      expect(existsSync(`${facts.patchPath}.bak-plugin-manager`)).toBe(false)
+    } finally {
+      failed.mockRestore()
+    }
+  })
+
+  it('reports a failed detached write rather than returning the proposed state', async () => {
+    const { facts, dir } = makeProfile()
+    tempDirs.push(dir)
+    mkdirSync(`${facts.patchPath}.bak-plugin-manager`)
+    const { res, status } = captureResponse()
+    await setEnabledHandler(facts)(loopbackRequest({ id: 'dsh-memoir', enabled: false }), res)
+    expect(status()).toBe(500)
+    expect(readFileSync(facts.patchPath, 'utf8')).toBe('# layer\n[]\n')
+  })
+
   it('rejects a stale toggle after the plugin disappears without writing an orphan row', async () => {
     const { facts, dir } = makePlainProfile(['dsh-removed'])
     tempDirs.push(dir)
@@ -294,6 +414,21 @@ describe('set-enabled id space', () => {
     await setEnabledHandler(facts)(loopbackRequest({ id: 'web-ui-nonexistent', enabled: false }), res)
     expect(status()).toBe(404)
     expect(readFileSync(facts.patchPath, 'utf8')).toBe('# layer\n[]\n')
+  })
+
+  it.each([true, false])('changes the last effective flag when insert comes last: %s', async insertLast => {
+    const { facts, dir } = makeAggregateProfile()
+    tempDirs.push(dir)
+    const id = 'web-ui-task-board'
+    const bare = `- id: ${id}\n  disabled: ${!insertLast}\n`
+    const insert = `- insert:\n    - id: ${id}\n      disabled: ${insertLast}\n`
+    writeFileSync(facts.patchPath, insertLast ? bare + insert : insert + bare)
+    const response = captureResponse()
+    await setEnabledHandler(facts)(loopbackRequest({ id, enabled: true }), response.res)
+    expect(response.status()).toBe(200)
+    const { plugin } = JSON.parse(response.body()) as { plugin: WireRow }
+    expect(plugin.children?.find(child => child.id === id)?.enabled).toBe(true)
+    expect(readFileSync(facts.patchPath, 'utf8').match(/disabled: \w+/g)).toEqual(['disabled: false', 'disabled: false'])
   })
 
   it('row-level enable writes through the insert-format row when present', async () => {

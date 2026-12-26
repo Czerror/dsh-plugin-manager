@@ -50,6 +50,16 @@ export interface PluginBatchUpdateResult {
   failed: PluginUpdateOutcome[]
 }
 
+export const MAX_BATCH_UPDATES = 50
+export const JOB_WAIT_MS = 7 * 60_000
+export const RESTART_WAIT_MS = 30_000
+
+export interface UpdateCursor {
+  id: string
+  index: number
+  total: number
+}
+
 export interface InstallProgressItem {
   kind: 'idle' | 'install' | 'update'
   stage: 'fetch' | 'download' | 'extract' | 'write'
@@ -144,6 +154,7 @@ export function parseInstalledPlugin(value: unknown): InstalledPluginItem {
   return parsePlugin(value.plugin, 0)
 }
 
+// A landed update can still require a restart; unusable wire data degrades to no restart.
 export function parseRestartRequired(value: unknown): string[] {
   if (!Array.isArray(value)) return []
   const names: string[] = []
@@ -225,6 +236,34 @@ export function parseUpdateOutcomes(value: unknown): PluginUpdateOutcome[] {
     if (isString(item.error) && item.error !== '') row.error = item.error
     if (item.restartRequired === true) row.restartRequired = true
     rows.push(row)
+  }
+  return rows
+}
+
+export function parseGatewayJobId(value: unknown, endpoint: string): string {
+  if (!isRecord(value) || !isString(value.jobId) || value.jobId.trim() === '') {
+    throw new Error(`plugin-manager: gateway ${endpoint} returned no job`)
+  }
+  return value.jobId
+}
+
+export function parseGatewayJob(value: unknown, jobId: string) {
+  const job = isRecord(value) ? value.job : undefined
+  if (!isRecord(job)) throw new Error('plugin-manager: gateway job vanished')
+  if (job.id !== undefined && job.id !== jobId) throw new Error('plugin-manager: gateway job id mismatch')
+  if (job.phase === 'error') {
+    throw new Error(isString(job.error) && job.error !== '' ? job.error : 'plugin-manager: gateway job failed')
+  }
+  if (job.phase !== 'running' && job.phase !== 'done') throw new Error('plugin-manager: invalid gateway job phase')
+  return job
+}
+
+export function parseFinishedUpdates(value: unknown, ids: readonly string[]): PluginUpdateOutcome[] {
+  const rows = parseUpdateOutcomes(value)
+  const missing = new Set(ids)
+  if (!Array.isArray(value) || value.length !== ids.length || rows.length !== ids.length
+    || rows.some(row => (row.phase !== 'done' && row.phase !== 'error') || !missing.delete(row.id))) {
+    throw new Error('plugin-manager: invalid gateway update results')
   }
   return rows
 }

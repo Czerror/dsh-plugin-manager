@@ -16,8 +16,8 @@ function facts(): ProfileFacts {
   }
 }
 
-function request(remoteAddress = '127.0.0.1', method = 'POST'): IncomingMessage {
-  const stream = Readable.from([Buffer.from('{}')]) as unknown as IncomingMessage
+function request(remoteAddress = '127.0.0.1', method = 'POST', body: unknown = {}): IncomingMessage {
+  const stream = Readable.from([Buffer.from(JSON.stringify(body))]) as unknown as IncomingMessage
   stream.socket = { remoteAddress } as IncomingMessage['socket']
   stream.headers = { host: '127.0.0.1:19387' }
   stream.method = method
@@ -42,8 +42,9 @@ function restartRoute(
     exit?: () => void
     schedule?: (run: () => void) => void
   },
+  isBusy = () => false,
 ) {
-  const gateway = {} as unknown as CliGateway
+  const gateway = { isBusy, setRestartPending: vi.fn() } as unknown as CliGateway
   const handler = makeGatewayRoutes({
     facts: facts(),
     gateway,
@@ -67,6 +68,66 @@ function launch(overrides: Partial<RestartFacts> = {}): RestartFacts {
 }
 
 describe('gateway restart route', () => {
+  it('keeps registry resolution and restart mutually exclusive in both directions', async () => {
+    const install = vi.fn(() => ({ jobId: 'job-1' }))
+    const gateway = { install, isBusy: () => false, setRestartPending: vi.fn() } as unknown as CliGateway
+    const startHelper = vi.fn(() => true)
+    const conflict = response()
+    const routes = makeGatewayRoutes({
+      facts: facts(), gateway, cliAvailable: () => true, restartFacts: () => launch(),
+      restartRuntime: { startHelper, schedule: vi.fn() },
+      fetchManifest: async () => {
+        await restart(request(), conflict.res)
+        return { version: '1.0.0' }
+      },
+    })
+    const restart = routes.find(route => route.path.endsWith('/restart'))!.handler
+    const submit = routes.find(route => route.path.endsWith('/install'))!.handler
+    const post = () => request('127.0.0.1', 'POST', { spec: 'dsh-test' })
+    await submit(post(), response().res)
+    expect(conflict.status()).toBe(409)
+    expect(startHelper).not.toHaveBeenCalled()
+    await restart(request(), response().res)
+    expect(gateway.setRestartPending).toHaveBeenCalledExactlyOnceWith(true)
+    const late = response()
+    await submit(post(), late.res)
+    expect(late.status()).toBe(409)
+    expect(install).toHaveBeenCalledExactlyOnceWith('dsh-test@1.0.0')
+  })
+
+  it('allows a retry when systemd rejects delivery', async () => {
+    const requestUnit = vi.fn(() => false)
+    const handler = restartRoute(launch({ systemd: { unit: 'dsh-web.service', scope: 'user' } }), { requestUnit })
+    await handler(request(), response().res)
+    const retry = response()
+    await handler(request(), retry.res)
+    expect(retry.status()).toBe(202)
+    expect(requestUnit).toHaveBeenCalledTimes(2)
+  })
+
+  it('refuses to schedule a restart during a queued mutation', async () => {
+    const startHelper = vi.fn(() => true)
+    const handler = restartRoute(launch(), { startHelper }, () => true)
+    const captured = response()
+    await handler(request(), captured.res)
+    expect(captured.status()).toBe(409)
+    expect(startHelper).not.toHaveBeenCalled()
+  })
+
+  it('schedules only one restart until the host exits', async () => {
+    const startHelper = vi.fn(() => true)
+    const schedule = vi.fn()
+    const handler = restartRoute(launch(), { startHelper, schedule })
+    const first = response()
+    const second = response()
+    await handler(request(), first.res)
+    await handler(request(), second.res)
+    expect(first.status()).toBe(202)
+    expect(second.status()).toBe(409)
+    expect(startHelper).toHaveBeenCalledOnce()
+    expect(schedule).toHaveBeenCalledOnce()
+  })
+
   it('user reading the restart plan: the mode is answered and nothing is touched', async () => {
     // Given a terminal-launched host with a working helper
     const startHelper = vi.fn(() => true)

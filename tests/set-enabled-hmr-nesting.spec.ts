@@ -41,8 +41,9 @@ describe('the set-enabled patch write vs. the HMR transaction (issue #1816)', ()
     expect(body).toContain('await runDetached(')
     const write = body.indexOf('await runDetached(')
     const snapshot = body.indexOf('snapshotGateway(facts, next)')
-    expect(write).toBeGreaterThan(-1)
-    expect(snapshot).toBeGreaterThan(write)
+    expect(snapshot).toBeGreaterThan(-1)
+    expect(write).toBeGreaterThan(snapshot)
+    expect(body.indexOf('return { plugin }')).toBeGreaterThan(write)
   })
 
   it('operator keeps the current-vs-desired guard around the write', () => {

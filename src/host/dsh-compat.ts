@@ -18,3 +18,12 @@ export function evaluateDshCompatibility(host: string, range: string): DshCompat
     ? { verdict: 'satisfied' }
     : { verdict: 'host-too-low' }
 }
+
+// Fail closed on unverifiable compatibility, but report hostVersion only after a real failed comparison.
+export function compatibilityOf(hostVersion: string | undefined, requiresDsh: string) {
+  if (hostVersion === undefined) return { requiresDsh, compatible: false }
+  const compatibility = evaluateDshCompatibility(hostVersion, requiresDsh)
+  // An unverifiable requirement is blocked but must not be described as below the minimum.
+  if (compatibility.verdict === 'unverifiable') return { requiresDsh, compatible: false }
+  return { requiresDsh, hostVersion, compatible: compatibility.verdict === 'satisfied' }
+}

@@ -1,12 +1,12 @@
 // The official page has no batch action slot, so this mounts a sibling React root in its toolbar or legacy Installed heading.
 
 import { createElement } from 'react'
-import { createRoot, type Root } from 'react-dom/client'
-import { subscribeBodyInvalidations } from './body-mutations.ts'
+import { mountPluginPanel, pluginPanel } from './plugin-panel-mount.tsx'
 import { PluginListToolbar, type PluginListToolbarProps } from './PluginListToolbar.tsx'
 import css from './plugin-manager.module.css'
 
-export const TOOLBAR_MOUNT_SELECTOR = '[data-dsh-plugin-manager-toolbar]'
+const MARKER = 'data-dsh-plugin-manager-toolbar'
+export const TOOLBAR_MOUNT_SELECTOR = `[${MARKER}]`
 
 export type PluginListToolbarMountInput = Omit<PluginListToolbarProps, 't'> & {
   t: PluginListToolbarProps['t']
@@ -19,7 +19,7 @@ export interface PluginToolbarMountOptions {
 
 // Official class names are hashed, so locate the heading through data attributes and DOM position.
 export function toolbarSeat(): HTMLElement | undefined {
-  const page = document.querySelector('[data-plugin-panel]')
+  const page = pluginPanel()
   const group = page?.querySelector('[data-plugin-group="bundles"]')
   const head = group?.firstElementChild
   if (head instanceof HTMLElement) return head
@@ -27,42 +27,19 @@ export function toolbarSeat(): HTMLElement | undefined {
 }
 
 export function mountPluginListToolbar(options: PluginToolbarMountOptions): () => void {
-  if (typeof document === 'undefined') return () => {}
-  // DOM idempotency also covers HMR re-injection.
-  if (document.querySelector(TOOLBAR_MOUNT_SELECTOR) !== null) return () => {}
-
-  const container = document.createElement('div')
-  container.setAttribute('data-dsh-plugin-manager-toolbar', '')
-  container.className = css.mount
-  const root: Root = createRoot(container)
-  const render = (): void => {
-    root.render(createElement(PluginListToolbar, options.props()))
-  }
-  render()
-
-  const place = (): void => {
-    const seat = toolbarSeat()
-    if (seat === undefined) {
-      container.remove()
-      return
-    }
-    // Two mounts can subscribe before the page exists; only one may claim its first position.
-    if (container.parentElement !== seat && seat.querySelector(TOOLBAR_MOUNT_SELECTOR)) return
-    if (seat.hasAttribute('data-plugin-toolbar')) {
-      if (seat.firstElementChild !== container) seat.prepend(container)
-    } else if (container.parentElement !== seat) {
-      seat.append(container)
-    }
-  }
-  place()
-
-  const unsubscribeBody = subscribeBodyInvalidations(place)
-  const unsubscribeLocale = options.subscribe === undefined ? ((): void => {}) : options.subscribe(render)
-
-  return () => {
-    unsubscribeBody()
-    unsubscribeLocale()
-    root.unmount()
-    container.remove()
-  }
+  return mountPluginPanel({
+    marker: MARKER,
+    className: css.mount,
+    seat: toolbarSeat,
+    content: () => createElement(PluginListToolbar, options.props()),
+    subscribe: options.subscribe,
+    preserveState: true,
+    place(seat, container) {
+      if (seat.hasAttribute('data-plugin-toolbar')) {
+        if (seat.firstElementChild !== container) seat.prepend(container)
+      } else if (container.parentElement !== seat) {
+        seat.append(container)
+      }
+    },
+  })
 }

@@ -1,36 +1,34 @@
 // The CLI is the profile writer except on application-owned profiles, which use the official in-process manager.
 
-import { spawn, type ChildProcess } from 'node:child_process'
-import { closeSync, existsSync, openSync, readSync, realpathSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { dirname, join, posix, win32 } from 'node:path'
-import { isMap, isSeq, parseAllDocuments } from 'yaml'
+import { join } from 'node:path'
+import semver from 'semver'
+import { awaitCliExit, capture, composedEntryIdsOf, findDshBinary, hostBundleDir, MAX_DUMP_CONFIG_BYTES, spawnDsh } from './cli.ts'
+import { applyNativeUpdate, nativeManagerFailure, nativeUpdateFailure, nativeUpdateRestartRequired, nativeUpdateRestoreNote, restoreBundleIndex, restoreBundleSelection, type NativePluginManager } from './native-manager.ts'
 import type { InstalledPluginItem } from '../core/protocol.ts'
 import type { ControlChange } from '../core/conflict.ts'
 import { diffLayer, overlappingIds, significantChanges, type LayerChange, type LayerSnapshot } from '../core/patch-diff.ts'
 import { declaresBundle, duplicateMountBundles } from './bundle-guard.ts'
-import { readProfileManifest, reorderProfileBundle, stripProfileBundles, type ProfileFacts } from './profile.ts'
-import { collectGroupEntryIds, declaredRowIds, insertRowsOf, isGroupEntry, parsePatch, bareRowEnabled, bareRowId, pruneOrphanRowOverrides, repairStaleRowNames, writePatchAtomic, type PrunedOverrides, type RepairedRowNames } from './rows.ts'
+import { readPatchText, readProfileManifest, reorderProfileBundle, stripProfileBundles, type ProfileFacts, type ProfileManifest } from './profile.ts'
+import { declaredRowIds, insertRowsOf, inspectBundlePatch, pruneOrphanRowOverrides, repairStaleRowNames, writePatchAtomic, type PrunedOverrides, type RepairedRowNames } from './rows.ts'
+import { isDirectRegistrySpec, isValidNpmPackageName } from './registry.ts'
 import { buildPluginRow, claimedEntryIdsOf } from './state.ts'
-import { createOutputCapture, type OutputCapture } from './console-output.ts'
+import { createOutputCapture } from './console-output.ts'
+import { GatewayJobs, type ExpectedPackage, type GatewayJob, type GatewayUpdateEntry, type GatewayUpdateExpectation } from './jobs.ts'
+
+export { unsafeSpecReason, type GatewayJob, type GatewayUpdateEntry, type GatewayUpdateExpectation, type GatewayUpdateOutcome } from './jobs.ts'
+
+export { nativeManagerFailure, nativeManagerRefusalCode, nativeManagerRestartRequired, nativeUpdateFailure, nativeUpdateRefusalCode, nativeUpdateRestartRequired, nativeUpdateRestoreNote, type NativePluginManager, type NativeManagerOutcome, type NativeUpdateOutcome } from './native-manager.ts'
+
+export { findDshBinary, hostBundleDir, readFileHead, isNodeScript, dshSpawnCommand, windowsCmdPath, windowsCmdShimArgs, withPrependedPath, SPAWN_FAILURE_EXIT_CODE, guardSpawnFailure, type ChildExit, awaitChildExit, awaitCliExit, spawnDsh, composedEntryIdsOf, detectOfficialChannels } from './cli.ts'
 
 const ADD_TIMEOUT_MS = 6 * 60_000
 const REMOVE_TIMEOUT_MS = 2 * 60_000
-const DETECT_CHANNELS_TIMEOUT_MS = 30_000
 const MAX_OUTPUT_BYTES = 32_000
-const MAX_DUMP_CONFIG_BYTES = 512_000
-const MAX_FINISHED_JOBS = 100
 
-// The official CLI forwards to pnpm through cmd.exe on Windows, so shell metacharacters and leading option dashes must not reach its arguments.
-const UNSAFE_SPEC_CHARS = /[&|<>"'`%!\n\r\0]/
-
-export function unsafeSpecReason(spec: string): string | undefined {
-  if (spec.trimStart().startsWith('-')) {
-    return 'plugin-manager: spec 不能以 - 开头（防止命令行选项注入），已拒绝'
-  }
-  return UNSAFE_SPEC_CHARS.test(spec)
-    ? 'plugin-manager: spec 含有危险的 shell 元字符或控制字符，已拒绝'
-    : undefined
+function controlChange(change: LayerChange): ControlChange {
+  return { ...change, name: change.id }
 }
 
 // Match pnpm's bracketed ignored-build diagnostic through the end of its line.
@@ -41,503 +39,9 @@ export function reportsIgnoredBuilds(output: string): boolean {
   return IGNORED_BUILDS_PATTERN.test(output)
 }
 
-export interface GatewayUpdateOutcome {
-  id: string
-  targetVersion?: string
-  phase: 'pending' | 'running' | 'done' | 'error'
-  landed?: string
-  error?: string
-  restartRequired?: boolean
-}
-
-export type GatewayUpdateEntry =
-  | { kind: 'apply', id: string, version: string }
-  | { kind: 'migrate', id: string, targetId: string, targetVersion: string, targetSpec: string }
-  | { kind: 'refused', id: string, error: string }
-
-export interface GatewayJob {
-  id: string
-  action: 'install' | 'update' | 'update-all' | 'migrate' | 'remove'
-  spec: string
-  targetId?: string
-  targetVersion?: string
-  sourceId?: string
-  targetSpec?: string
-  phase: 'running' | 'done' | 'error'
-  plugin?: InstalledPluginItem
-  conflicts?: ControlChange[]
-  // Notices record duplicate bundle entries stripped after the CLI re-added an existing patch-row mount.
-  notices?: ControlChange[]
-  // A restart-required job is still done: the version landed, but this process has not loaded it.
-  restartRequired?: string[]
-  results?: GatewayUpdateOutcome[]
-  current?: string
-  // Warnings preserve pnpm's tolerated non-zero exit after the profile confirms the change landed.
-  warnings?: string[]
-  error?: string
-}
-
-// Resource roots come from Electron or the host entry path; candidates must still exist before use.
-function desktopResourceRoots(
-  hostEntryPath: string | undefined,
-  resourcesPath: string | undefined,
-  pathApi: typeof win32,
-): string[] {
-  const roots: string[] = []
-  if (resourcesPath !== undefined && resourcesPath !== '') roots.push(resourcesPath)
-  if (hostEntryPath !== undefined && hostEntryPath !== '') {
-    let current = pathApi.dirname(hostEntryPath)
-    for (let depth = 0; depth < 12; depth += 1) {
-      const parent = pathApi.dirname(current)
-      if (parent === current) break
-      current = parent
-      // macOS spells the directory Resources; a false positive only adds a candidate that must exist.
-      if (pathApi.basename(current).toLowerCase() === 'resources') {
-        roots.push(current)
-        break
-      }
-    }
-  }
-  return roots
-}
-
-function processResourcesPath(): string | undefined {
-  const value = (process as unknown as { resourcesPath?: unknown }).resourcesPath
-  return typeof value === 'string' && value !== '' ? value : undefined
-}
-
-export function findDshBinary(
-  env: NodeJS.ProcessEnv = process.env,
-  platform: string = process.platform,
-  exists: (path: string) => boolean = existsSync,
-  hostEntryPath: string | undefined = process.argv[1],
-  resourcesPath: string | undefined = processResourcesPath(),
-): string | null {
-  const candidates: string[] = []
-  const separator = platform === 'win32' ? ';' : ':'
-  const pathApi = platform === 'win32' ? win32 : posix
-  for (const dir of (env.PATH ?? '').split(separator)) {
-    if (dir === '') continue
-    if (platform === 'win32') {
-      candidates.push(`${dir}\\dsh.cmd`, `${dir}\\dsh.exe`)
-    } else {
-      candidates.push(`${dir}/dsh`)
-    }
-  }
-  // A wrapper or npx launch may omit node_modules/.bin from PATH, so probe ancestors of the host entry.
-  if (hostEntryPath !== undefined && hostEntryPath !== '') {
-    let current = pathApi.dirname(hostEntryPath)
-    for (let depth = 0; depth < 10; depth += 1) {
-      const binDir = pathApi.join(current, 'node_modules', '.bin')
-      if (platform === 'win32') candidates.push(pathApi.join(binDir, 'dsh.cmd'), pathApi.join(binDir, 'dsh.exe'))
-      else candidates.push(pathApi.join(binDir, 'dsh'))
-      const parent = pathApi.dirname(current)
-      if (parent === current) break
-      current = parent
-    }
-  }
-  if (platform === 'darwin') {
-    candidates.push('/opt/homebrew/bin/dsh', '/usr/local/bin/dsh')
-  }
-  // Desktop and package layouts keep the CLI beside their own files; stripped .bin shims leave lib/bin.js launchable.
-  if (hostEntryPath !== undefined && hostEntryPath !== '') {
-    const entryDir = pathApi.dirname(hostEntryPath)
-    const packageRoot = pathApi.dirname(entryDir)
-    candidates.push(pathApi.join(packageRoot, 'lib', 'bin.js'))
-  }
-  // Packaged Desktop keeps its CLI in a sibling resource tree that is absent from the host PATH.
-  for (const root of desktopResourceRoots(hostEntryPath, resourcesPath, pathApi)) {
-    const cliBin = pathApi.join(root, 'runtime', 'cli', 'bin')
-    if (platform === 'win32') {
-      candidates.push(pathApi.join(cliBin, 'dsh.cmd'), pathApi.join(cliBin, 'dsh.exe'))
-    } else {
-      candidates.push(pathApi.join(cliBin, 'dsh'))
-    }
-  }
-  for (const candidate of candidates) {
-    if (exists(candidate)) return candidate
-  }
-  return null
-}
-
-const HOST_PROBE_DEPTH = 16
-
-function realpathOf(path: string): string | undefined {
-  try {
-    return realpathSync(path)
-  } catch {
-    return undefined
-  }
-}
-
-// Official bundles may be mounted from the DSH installation rather than a profile copy, so resolve through the CLI entry.
-export function hostBundleDir(
-  binary: string | null,
-  name: string,
-  exists: (path: string) => boolean = existsSync,
-  resolveReal: (path: string) => string | undefined = realpathOf,
-): string | undefined {
-  if (binary === null || binary === '') return undefined
-  const segments = name.split('/')
-  let current = dirname(resolveReal(binary) ?? binary)
-  for (let depth = 0; depth < HOST_PROBE_DEPTH; depth += 1) {
-    for (const modules of [join(current, 'node_modules'), join(current, 'lib', 'node_modules')]) {
-      const dir = join(modules, ...segments)
-      if (exists(join(dir, 'package.json'))) return dir
-    }
-    const parent = dirname(current)
-    if (parent === current) break
-    current = parent
-  }
-  return undefined
-}
-
-// Decode once because Windows console bytes may straddle reads and use an OEM code page.
-function capture(chunk: Buffer, buffer: OutputCapture): void {
-  buffer.push(chunk)
-}
-
-const SHEBANG_PROBE_BYTES = 256
-
-export function readFileHead(path: string): string | undefined {
-  let fd: number | undefined
-  try {
-    fd = openSync(path, 'r')
-    const buffer = Buffer.alloc(SHEBANG_PROBE_BYTES)
-    const read = readSync(fd, buffer, 0, SHEBANG_PROBE_BYTES, 0)
-    return buffer.subarray(0, read).toString('utf8')
-  } catch {
-    return undefined
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd)
-      } catch {
-      }
-    }
-  }
-}
-
-// A Node shebang resolves node through PATH, which a GUI-launched host may not provide.
-export function isNodeScript(path: string, readHead: (path: string) => string | undefined = readFileHead): boolean {
-  if (/\.(?:c|m)?js$/i.test(path)) return true
-  const head = readHead(path)
-  if (head === undefined) return false
-  const firstLine = head.split('\n', 1)[0] ?? ''
-  return /^#!.*\bnode\b/.test(firstLine)
-}
-
-// Run Node scripts through a concrete interpreter and avoid cmd.exe parsing for paths with spaces.
-export function dshSpawnCommand(
-  binary: string,
-  platform: string = process.platform,
-  localNodeExists: (path: string) => boolean = existsSync,
-  binJsExists: (path: string) => boolean = existsSync,
-  readHead: (path: string) => string | undefined = readFileHead,
-): { command: string; argsPrefix: string[] } {
-  if (platform !== 'win32') {
-    if (!isNodeScript(binary, readHead)) return { command: binary, argsPrefix: [] }
-    const sibling = posix.join(posix.dirname(binary), 'node')
-    return { command: localNodeExists(sibling) ? sibling : process.execPath, argsPrefix: [binary] }
-  }
-  // Parse Windows candidates with win32 semantics even when the probing host is POSIX.
-  const dir = win32.dirname(binary)
-  const localNode = win32.join(dir, 'node.exe')
-  // The packaged host runs under its bundled Node, so process.execPath can execute bin.js.
-  if (win32.basename(binary).toLowerCase() === 'bin.js') {
-    return { command: process.execPath, argsPrefix: [binary] }
-  }
-  // Probe both npm-global and npx layouts for the package behind a Windows shim.
-  const binJsCandidates = [
-    win32.join(dir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
-    win32.join(dir, '..', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
-  ]
-  const binJs = binJsCandidates.find((candidate) => binJsExists(candidate))
-  if (binJs === undefined) return { command: binary, argsPrefix: [] }
-  return { command: localNodeExists(localNode) ? localNode : process.execPath, argsPrefix: [binJs] }
-}
-
-const WINDOWS_ROOT_FALLBACK = 'C:\\Windows'
-
-// Windows environment variable names are case-insensitive, and launchers may use different spellings.
-function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
-  const wanted = name.toUpperCase()
-  for (const [key, value] of Object.entries(env)) {
-    if (typeof value !== 'string' || value.trim() === '') continue
-    if (key.toUpperCase() === wanted) return value
-  }
-  return undefined
-}
-
-// Resolve cmd.exe from the environment because a GUI host PATH may omit system directories.
-export function windowsCmdPath(env: NodeJS.ProcessEnv = process.env): string {
-  const comSpec = envValue(env, 'ComSpec')
-  if (comSpec !== undefined) return comSpec
-  const root = envValue(env, 'SystemRoot') ?? envValue(env, 'windir') ?? WINDOWS_ROOT_FALLBACK
-  return win32.join(root, 'System32', 'cmd.exe')
-}
-
-// Reject shell metacharacters before building the trusted .cmd shim command line.
-export function windowsCmdShimArgs(binary: string, args: readonly string[]): string[] {
-  const unsafe = /[&|<>"'`%!\n\r\0]/
-  if (/["%\n\r\0]/.test(binary) || args.some(arg => unsafe.test(arg))) {
-    throw new Error('plugin-manager: unsafe Windows command argument')
-  }
-  const commandLine = `""${binary}" ${args.map(arg => `"${arg}"`).join(' ')}"`
-  return ['/d', '/s', '/c', commandLine]
-}
-
-// Collapse PATH case variants so the child keeps the system directories.
-export function withPrependedPath(
-  env: NodeJS.ProcessEnv,
-  dir: string,
-  platform: string = process.platform,
-): NodeJS.ProcessEnv {
-  const separator = platform === 'win32' ? ';' : ':'
-  const pathKeys = Object.keys(env).filter(key => key.toUpperCase() === 'PATH')
-  const current = pathKeys.map(key => env[key]).find(value => value !== undefined && value !== '') ?? ''
-  const next: NodeJS.ProcessEnv = {}
-  for (const [key, value] of Object.entries(env)) {
-    if (key.toUpperCase() !== 'PATH') next[key] = value
-  }
-  next.PATH = current === '' ? dir : `${dir}${separator}${current}`
-  return next
-}
-
-// A failed spawn may emit error without close, so callers need a synthetic exit code.
-export const SPAWN_FAILURE_EXIT_CODE = -1
-
-const SPAWN_FAILURE = new WeakMap<ChildProcess, string>()
-
-function isSpawnFailure(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) return false
-  const syscall = (error as { syscall?: unknown }).syscall
-  return typeof syscall === 'string' && syscall.startsWith('spawn')
-}
-
-function spawnFailureText(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error)
-  return 'plugin-manager: 无法启动子进程（' + message + '）'
-}
-
-// An unhandled ChildProcess error crashes the host; record it and synthesize close when no process started.
-export function guardSpawnFailure(child: ChildProcess): ChildProcess {
-  let closed = false
-  child.on('close', () => { closed = true })
-  child.on('error', (error: unknown) => {
-    if (!isSpawnFailure(error)) return
-    SPAWN_FAILURE.set(child, spawnFailureText(error))
-    if (closed) return
-    closed = true
-    child.emit('close', SPAWN_FAILURE_EXIT_CODE, null)
-  })
-  return child
-}
-
-export interface ChildExit {
-  code: number | null
-  spawnError?: string
-}
-
-export async function awaitChildExit(child: ChildProcess): Promise<ChildExit> {
-  return new Promise<ChildExit>(resolve => {
-    let settled = false
-    const finish = (code: number | null): void => {
-      if (settled) return
-      settled = true
-      const spawnError = SPAWN_FAILURE.get(child)
-      resolve(spawnError === undefined ? { code } : { code, spawnError })
-    }
-    child.on('close', (code: number | null) => { finish(code) })
-    child.on('error', () => { finish(SPAWN_FAILURE_EXIT_CODE) })
-  })
-}
-
-export async function awaitCliExit(
-  child: ChildProcess,
-  output: OutputCapture,
-  timeoutMs?: number,
-): Promise<number | null> {
-  const timer = timeoutMs === undefined ? undefined : setTimeout(() => { child.kill() }, timeoutMs)
-  try {
-    const exit = await awaitChildExit(child)
-    if (exit.spawnError !== undefined) capture(Buffer.from(exit.spawnError + '\n'), output)
-    return exit.code
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-  }
-}
-
-// Put the CLI directory first on the child PATH so its node, pnpm and npx resolve beside it.
-export function spawnDsh(binary: string, args: string[], env: NodeJS.ProcessEnv) {
-  const { command, argsPrefix } = dshSpawnCommand(binary)
-  const pathApi = process.platform === 'win32' ? win32 : posix
-  const childEnv = withPrependedPath(env, pathApi.dirname(binary))
-  if (process.platform === 'win32' && command.toLowerCase().endsWith('.cmd')) {
-    return guardSpawnFailure(spawn(windowsCmdPath(env), windowsCmdShimArgs(command, args), {
-      env: childEnv,
-      windowsVerbatimArguments: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }))
-  }
-  return guardSpawnFailure(spawn(command, [...argsPrefix, ...args], {
-    env: command === process.execPath ? { ...childEnv, ELECTRON_RUN_AS_NODE: '1' } : childEnv,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  }))
-}
-
-// Require a real id row; a substring probe false-positives on unrelated entries.
-const OFFICIAL_INSTALLER_PATTERN = /^\s*-?\s*id:\s*['"]?plugin-(?:installer|control)['"]?\s*$/m
-
-export function composedEntryIdsOf(dump: string): Set<string> | undefined {
-  const ids = new Set<string>()
-  for (const rawLine of dump.split('\n')) {
-    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
-    const match = /^-[ \t]+id:[ \t]*(.+?)[ \t]*$/.exec(line)
-    if (match === null) continue
-    const value = match[1]
-    const unquoted = /^'(.*)'$/.exec(value)?.[1] ?? /^"(.*)"$/.exec(value)?.[1] ?? value
-    if (unquoted !== '') ids.add(unquoted)
-  }
-  collectDumpGroupChildIds(dump, ids)
-  return ids.size === 0 ? undefined : ids
-}
-
-function collectDumpGroupChildIds(dump: string, ids: Set<string>): void {
-  let documents
-  try {
-    documents = parseAllDocuments(dump, { prettyErrors: false })
-  } catch {
-    return
-  }
-  for (const document of documents) {
-    if (document.errors.length > 0) continue
-    const root = document.contents
-    if (!isSeq(root)) continue
-    for (const entry of root.items) {
-      if (!isMap(entry) || !isGroupEntry(entry)) continue
-      collectGroupEntryIds(entry.get('config', true), ids)
-    }
-  }
-}
-
-// Detect official channels from the composed boot dump because runtime registration is not visible to the browser.
-export async function detectOfficialChannels(
-  binary: string,
-  profileName: string,
-  env: NodeJS.ProcessEnv = process.env,
-  spawnImpl: typeof spawnDsh = spawnDsh,
-): Promise<boolean> {
-  const output = createOutputCapture(MAX_DUMP_CONFIG_BYTES)
-  const child = spawnImpl(binary, ['--profile', profileName, '--dump-config'], env)
-  child.stdout?.on('data', (chunk: Buffer) => { capture(chunk, output) })
-  child.stderr?.on('data', (chunk: Buffer) => { capture(chunk, output) })
-  const code = await awaitCliExit(child, output, DETECT_CHANNELS_TIMEOUT_MS)
-  if (code !== 0) return false
-  return OFFICIAL_INSTALLER_PATTERN.test(output.read())
-}
-
-// The official in-process manager is an optional host service observed by contract, not imported.
-export interface NativePluginManager {
-  installBundle(spec: string, options?: { enabled?: boolean; requestId?: string }): Promise<unknown>
-  updateBundle?(name: string, version: string, options?: { requestId?: string }): Promise<unknown>
-  removeBundle(name: string): Promise<unknown>
-  setBundleEnabled?(name: string, enabled: boolean): Promise<unknown>
-}
-
-// The official manager folds failures into resolved verdicts, so callers must inspect application and error.
-export interface NativeManagerOutcome {
-  application?: string
-  changed?: boolean
-  error?: {
-    code?: string
-    diagnostic?: string
-    incompatible?: readonly { name?: string; version?: string; runtimeVersion?: string }[]
-  }
-}
-
-export function nativeManagerFailure(outcome: unknown): string | undefined {
-  if (typeof outcome !== 'object' || outcome === null) return undefined
-  const verdict = outcome as NativeManagerOutcome
-  if (verdict.application === 'cancelled') return '本次操作已取消（profile 未改动）'
-  if (verdict.application !== 'failed') return undefined
-  const failure = verdict.error
-  const diagnostic = typeof failure?.diagnostic === 'string' ? failure.diagnostic.trim() : ''
-  if (diagnostic !== '') return diagnostic
-  const incompatible = failure?.incompatible
-  if (Array.isArray(incompatible) && incompatible.length > 0) {
-    return incompatible
-      .map(item => `${item.name ?? '未知包'}@${item.version ?? '未知版本'} 与 dsh ${item.runtimeVersion ?? '当前版本'} 不兼容`)
-      .join('；')
-  }
-  const code = failure?.code
-  return typeof code === 'string' && code !== '' ? `官方插件管理器拒绝执行（${code}）` : '官方插件管理器报告失败'
-}
-
-export function nativeManagerRefusalCode(outcome: unknown): string | undefined {
-  if (typeof outcome !== 'object' || outcome === null) return undefined
-  const verdict = outcome as NativeManagerOutcome
-  if (verdict.application !== 'failed') return undefined
-  const code = verdict.error?.code
-  return typeof code === 'string' && code !== '' ? code : undefined
-}
-
-// restart-required means the profile moved while this process still serves the old state.
-export function nativeManagerRestartRequired(outcome: unknown): boolean {
-  if (typeof outcome !== 'object' || outcome === null) return false
-  const verdict = outcome as NativeManagerOutcome
-  return verdict.application === 'restart-required'
-}
-
-export interface NativeUpdateOutcome {
-  from?: string
-  to?: string
-  step?: 'check' | 'remove' | 'install'
-  result?: unknown
-  restore?: unknown
-}
-
-const NATIVE_UPDATE_STEP_LABELS: Record<string, string> = {
-  check: '检查新版本时被拒',
-  remove: '移除已安装版本时被拒',
-  install: '安装新版本时失败',
-}
-
-export function nativeUpdateFailure(outcome: unknown): string | undefined {
-  if (typeof outcome !== 'object' || outcome === null) return undefined
-  const value = outcome as NativeUpdateOutcome
-  const failure = nativeManagerFailure(value.result)
-  if (failure === undefined) return undefined
-  const label = NATIVE_UPDATE_STEP_LABELS[value.step ?? ''] ?? '更新未完成'
-  return `${label}（${failure}）`
-}
-
-export function nativeUpdateRefusalCode(outcome: unknown): string | undefined {
-  if (typeof outcome !== 'object' || outcome === null) return undefined
-  return nativeManagerRefusalCode((outcome as NativeUpdateOutcome).result)
-}
-
-export function nativeUpdateRestartRequired(outcome: unknown): boolean {
-  if (typeof outcome !== 'object' || outcome === null) return false
-  return nativeManagerRestartRequired((outcome as NativeUpdateOutcome).result)
-}
-
-export function nativeUpdateRestoreNote(outcome: unknown): string {
-  if (typeof outcome !== 'object' || outcome === null) return ''
-  const value = outcome as NativeUpdateOutcome
-  if (value.restore === undefined) return ''
-  const from = typeof value.from === 'string' && value.from !== '' ? value.from : '更新前的版本'
-  const failure = nativeManagerFailure(value.restore)
-  return failure === undefined
-    ? `；已装回 ${from}`
-    : `；装回 ${from} 也失败：${failure}，请手动重新安装`
-}
-
-interface CapturedState {
+interface CapturedState extends ProfileManifest {
   layer: LayerSnapshot
-  bundles: string[]
   patchText: string
-  dependencies: string[]
 }
 
 // A tolerated exit carries pnpm's diagnostic while the profile decides whether the change landed.
@@ -547,11 +51,7 @@ interface TolerableExit {
 }
 
 export class CliGateway {
-  private readonly jobs = new Map<string, GatewayJob>()
-  private readonly finishedOrder: string[] = []
-  private counter = 0
-  // One mutation queue prevents interleaved before/after captures.
-  private queue: Promise<void> = Promise.resolve()
+  private readonly jobs = new GatewayJobs((job, expected) => this.executeJob(job, expected))
 
   constructor(
     private readonly facts: ProfileFacts,
@@ -564,23 +64,16 @@ export class CliGateway {
     } = {},
   ) {}
 
-  // Recover the queue tail after every task so one failed write cannot block later mutations.
+  isBusy(): boolean {
+    return this.jobs.isBusy()
+  }
+
+  setRestartPending(pending: boolean): void {
+    this.jobs.restartPending = pending
+  }
+
   withMutationLock<T>(task: () => Promise<T>): Promise<T> {
-    const result = this.queue.then(task)
-    this.queue = result.then(() => undefined, () => undefined)
-    return result
-  }
-
-  private enqueue(task: () => Promise<void>): void {
-    void this.withMutationLock(task).catch(() => {})
-  }
-
-  private retainFinished(jobId: string): void {
-    this.finishedOrder.push(jobId)
-    while (this.finishedOrder.length > MAX_FINISHED_JOBS) {
-      const evicted = this.finishedOrder.shift()
-      if (evicted !== undefined) this.jobs.delete(evicted)
-    }
+    return this.jobs.withMutationLock(task)
   }
 
   private binary(): string | null {
@@ -609,7 +102,7 @@ export class CliGateway {
     child.stdout?.on('data', (chunk: Buffer) => { capture(chunk, output) })
     child.stderr?.on('data', (chunk: Buffer) => { capture(chunk, output) })
     const code = await awaitCliExit(child, output, timeoutMs)
-    return { code, output: output.read().trim(), trimmed: output.trimmed() }
+    return { code, output: output.read(), trimmed: output.trimmed() }
   }
 
   private restoreSpec(name: string, spec: string): string {
@@ -618,10 +111,10 @@ export class CliGateway {
     return `${name}@${spec}`
   }
 
-  private async runMigration(job: GatewayJob): Promise<void> {
+  private async runMigration(job: GatewayJob, expected?: GatewayUpdateExpectation): Promise<void> {
+    if (this.usesNativeWriter()) throw new Error('plugin-manager: 官方插件管理器不支持聚合包迁移')
     const binary = this.binary()
     if (binary === null) {
-      job.phase = 'error'
       job.error = 'plugin-manager: dsh CLI not found on PATH'
       return
     }
@@ -630,20 +123,25 @@ export class CliGateway {
     const targetVersion = job.targetVersion
     const targetSpec = job.targetSpec
     if (sourceId === undefined || targetId === undefined || targetVersion === undefined || targetSpec === undefined) {
-      job.phase = 'error'
       job.error = 'plugin-manager: migration job is missing source/target identity'
       return
     }
-    const before = await this.capture()
-    if (!before.dependencies.includes(sourceId)) {
-      job.phase = 'error'
-      job.error = `plugin-manager: legacy aggregate ${sourceId} is not installed`
-      return
-    }
-    const beforeManifest = await readProfileManifest(this.facts.packageJsonPath)
-    const oldSpec = beforeManifest.dependencies[sourceId] ?? ''
+    const before = await this.capture('before')
+    await this.assertCurrent(before, sourceId, expected)
+    const oldSpec = before.dependencies[sourceId]
     const oldIndex = before.bundles.indexOf(sourceId)
-    const targetPreviouslyInstalled = before.dependencies.includes(targetId)
+    const targetPreviouslyInstalled = Object.hasOwn(before.dependencies, targetId)
+    const targetIsLocal = /^(?:link:|file:)/.test(targetSpec)
+    if (expected !== undefined && targetPreviouslyInstalled !== (expected.target !== undefined)) {
+      throw new Error(`plugin-manager: migration target ${targetId} changed; check for updates again`)
+    }
+    if (targetPreviouslyInstalled) {
+      const current = await this.assertCurrent(before, targetId, expected?.target)
+      if (!targetIsLocal && (current.source.kind !== 'npm' || !isDirectRegistrySpec(current.source.spec)
+        || !semver.valid(current.version) || semver.gt(current.version, targetVersion))) {
+        throw new Error(`plugin-manager: cannot replace ${targetId}@${current.version} with ${targetSpec}`)
+      }
+    }
 
     const remove = await this.runCli(
       binary,
@@ -651,22 +149,19 @@ export class CliGateway {
       REMOVE_TIMEOUT_MS,
     )
     if (remove.code !== 0) {
-      job.phase = 'error'
       job.error = remove.output === ''
         ? `plugin-manager: dsh plugin remove ${sourceId} failed with code ${String(remove.code)}`
         : remove.output
       return
     }
     let after = await this.capture()
-    if (after.dependencies.includes(sourceId)) {
-      job.phase = 'error'
+    if (Object.hasOwn(after.dependencies, sourceId)) {
       job.error = `plugin-manager: dsh plugin remove 报告成功，但 ${sourceId} 仍在 profile 中`
       return
     }
-    const targetIsLocal = /^(?:link:|file:)/.test(targetSpec)
     const shouldAddTarget = targetPreviouslyInstalled
       ? !targetIsLocal
-      : !after.dependencies.includes(targetId)
+      : !Object.hasOwn(after.dependencies, targetId)
     // Migration shares the install path's tolerated pnpm exit, so the profile remains the landing authority.
     let tolerated: TolerableExit | undefined
     if (shouldAddTarget) {
@@ -675,7 +170,7 @@ export class CliGateway {
         ['plugin', '--profile', this.facts.profileName, 'add', targetSpec],
         ADD_TIMEOUT_MS,
       )
-      if (add.code !== 0 && reportsIgnoredBuilds(add.output)) tolerated = { code: add.code, output: add.output }
+      if (add.code !== null && add.code > 0 && reportsIgnoredBuilds(add.output)) tolerated = { code: add.code, output: add.output }
       if (add.code !== 0 && tolerated === undefined) {
         if (await this.rollbackMigration(job, sourceId, targetId, oldSpec, oldIndex, targetPreviouslyInstalled)) {
           job.error = `plugin-manager: 迁移安装 ${targetSpec} 失败${add.output === '' ? '' : `：\n${add.output}`}`
@@ -684,7 +179,7 @@ export class CliGateway {
       }
       after = await this.capture()
     }
-    if (!after.dependencies.includes(targetId)) {
+    if (!Object.hasOwn(after.dependencies, targetId)) {
       const rolledBack = await this.rollbackMigration(job, sourceId, targetId, oldSpec, oldIndex, targetPreviouslyInstalled)
       if (rolledBack) {
         job.error = tolerated === undefined
@@ -711,48 +206,31 @@ export class CliGateway {
     }
     if (stripped.length > 0) {
       job.notices = stripped.map(name => ({ id: name, name, from: 'enabled', to: 'uninstalled' }))
+    }
+    let updated: InstalledPluginItem
+    try {
+      if (oldIndex >= 0) await reorderProfileBundle(this.facts.packageJsonPath, targetId, oldIndex)
       after = await this.capture()
-    }
-    if (oldIndex >= 0) await reorderProfileBundle(this.facts.packageJsonPath, targetId, oldIndex)
-    after = await this.capture()
-
-    const verify = await this.runCli(
-      binary,
-      ['--profile', this.facts.profileName, '--dump-config'],
-      90_000,
-      MAX_DUMP_CONFIG_BYTES,
-    )
-    if (verify.code !== 0) {
-      if (await this.rollbackMigration(job, sourceId, targetId, oldSpec, oldIndex, targetPreviouslyInstalled)) {
-        job.error = `plugin-manager: 迁移后的启动预检失败${verify.output === '' ? '' : `：\n${verify.output}`}`
+      const verify = await this.dumpProfile(binary)
+      if (verify.code !== 0) {
+        throw new Error(`迁移后的启动预检失败${verify.output === '' ? '' : `：\n${verify.output}`}`)
       }
-      return
-    }
-    // Retired aggregate rows leave user overrides orphaned after migration; skip pruning on truncated dumps.
-    if (!verify.trimmed && await this.pruneOrphanOverrides(job, verify.output) === undefined) return
-    const manifest = await readProfileManifest(this.facts.packageJsonPath)
-    const updated = await buildPluginRow(
-      this.facts,
-      targetId,
-      manifest.dependencies[targetId] ?? targetSpec,
-      after.layer.rows,
-    )
-    // Local links carry checkout versions, so only registry migrations require the exact target version.
-    if (!/^(?:link:|file:)/.test(targetSpec) && updated.version !== targetVersion) {
-      if (await this.rollbackMigration(job, sourceId, targetId, oldSpec, oldIndex, targetPreviouslyInstalled)) {
-        job.error = `plugin-manager: 迁移后 ${targetId} 版本为 ${updated.version}，预期 ${targetVersion}`
+      updated = await buildPluginRow(this.facts, targetId, after.dependencies[targetId], after.layer.rows)
+      // Local links carry checkout versions, so only registry migrations require the exact target version.
+      if (!targetIsLocal && updated.version !== targetVersion) {
+        throw new Error(`迁移后 ${targetId} 版本为 ${updated.version}，预期 ${targetVersion}`)
       }
+      // Retired aggregate rows leave user overrides orphaned after migration; skip pruning on truncated dumps.
+      if (!verify.trimmed && await this.pruneOrphanOverrides(job, verify.output) === undefined) return
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      await this.rollbackMigration(job, sourceId, targetId, oldSpec, oldIndex, targetPreviouslyInstalled)
+      job.error = `plugin-manager: ${reason}；${job.error}`
       return
     }
     job.plugin = updated
-    job.conflicts = significantChanges(diffLayer(before.layer, after.layer)).map(change => ({
-      id: change.id,
-      name: change.id,
-      from: change.from,
-      to: change.to,
-    }))
+    job.conflicts = significantChanges(diffLayer(before.layer, after.layer)).map(controlChange)
     if (tolerated !== undefined) this.recordToleratedExit(job, tolerated)
-    job.phase = 'done'
   }
 
   private async rollbackMigration(
@@ -765,16 +243,14 @@ export class CliGateway {
   ): Promise<boolean> {
     const binary = this.binary()
     if (binary === null) {
-      job.phase = 'error'
       job.error = 'plugin-manager: 迁移失败且无法回滚：dsh CLI not found on PATH'
       return false
     }
     const current = await this.capture()
     const restoreOld = this.restoreSpec(sourceId, oldSpec)
-    if (!targetPreviouslyInstalled && current.dependencies.includes(targetId)) {
+    if (!targetPreviouslyInstalled && Object.hasOwn(current.dependencies, targetId)) {
       const removed = await this.runCli(binary, ['plugin', '--profile', this.facts.profileName, 'remove', targetId], REMOVE_TIMEOUT_MS)
-      if (removed.code !== 0) {
-        job.phase = 'error'
+      if (removed.code !== 0 || Object.hasOwn((await this.capture()).dependencies, targetId)) {
         job.error = this.incompleteRollback(
           targetId,
           restoreOld,
@@ -785,7 +261,6 @@ export class CliGateway {
     }
     // Re-adding the legacy package would recreate two aggregates with the same row ids.
     if (targetPreviouslyInstalled) {
-      job.phase = 'error'
       job.error = 'plugin-manager: 聚合包迁移失败，已保留当前聚合包并移除旧包'
       return true
     }
@@ -794,15 +269,21 @@ export class CliGateway {
       ['plugin', '--profile', this.facts.profileName, 'add', restoreOld],
       ADD_TIMEOUT_MS,
     )
-    if (restored.code !== 0) {
-      job.phase = 'error'
+    if (restored.code !== 0 || !Object.hasOwn((await this.capture()).dependencies, sourceId)) {
       job.error = `plugin-manager: 迁移失败且回滚到 ${restoreOld} 失败${restored.output === '' ? '' : `：\n${restored.output}`}`
       return false
     }
     if (oldIndex >= 0) {
-      await reorderProfileBundle(this.facts.packageJsonPath, sourceId, oldIndex).catch(() => undefined)
+      try {
+        await reorderProfileBundle(this.facts.packageJsonPath, sourceId, oldIndex)
+        if ((await readProfileManifest(this.facts.packageJsonPath)).bundles.indexOf(sourceId) !== oldIndex) {
+          throw new Error('profile 未保留旧包层位置')
+        }
+      } catch (error) {
+        job.error = `plugin-manager: 回滚未完成：旧包已装回，但未能恢复 ${sourceId} 的 bundle 顺序：${error instanceof Error ? error.message : String(error)}`
+        return false
+      }
     }
-    job.phase = 'error'
     job.error = 'plugin-manager: 聚合包迁移失败，已回滚到旧包'
     return true
   }
@@ -822,465 +303,176 @@ export class CliGateway {
   }
 
   install(spec: string): { jobId: string } {
-    const job: GatewayJob = { id: `job-${++this.counter}`, action: 'install', spec, phase: 'running' }
-    this.jobs.set(job.id, job)
-    const unsafe = unsafeSpecReason(spec)
-    if (unsafe !== undefined) {
-      job.phase = 'error'
-      job.error = unsafe
-      this.retainFinished(job.id)
-      return { jobId: job.id }
-    }
-    const native = this.nativeManager()
-    if (native !== undefined) {
-      this.enqueueNativeInstall(job, native)
-      return { jobId: job.id }
-    }
-    this.enqueue(() => this.run(job, ['plugin', '--profile', this.facts.profileName, 'add', spec], ADD_TIMEOUT_MS))
-    return { jobId: job.id }
+    return this.jobs.submit({ kind: 'install', spec })
   }
 
-  update(id: string, version: string): { jobId: string } {
-    const job = this.newUpdateJob(id, version)
-    this.jobs.set(job.id, job)
-    const unsafe = unsafeSpecReason(job.spec)
-    if (unsafe !== undefined) {
-      job.phase = 'error'
-      job.error = unsafe
-      this.retainFinished(job.id)
-      return { jobId: job.id }
-    }
-    this.enqueue(() => this.settleUpdateJob(job))
-    return { jobId: job.id }
+  update(id: string, version: string, expected?: ExpectedPackage): { jobId: string } {
+    return this.jobs.submit({ kind: 'apply', id, version, expected })
   }
 
-  private newUpdateJob(id: string, version: string): GatewayJob {
-    return {
-      id: `job-${++this.counter}`,
-      action: 'update',
-      spec: `${id}@${version}`,
-      targetId: id,
-      targetVersion: version,
-      phase: 'running',
-    }
-  }
-
-  // Batch is a serial sequence over the single-plugin writer; one refused row must not end the run.
   updateAll(entries: readonly GatewayUpdateEntry[]): { jobId: string } {
-    const job: GatewayJob = {
-      id: `job-${++this.counter}`,
-      action: 'update-all',
-      spec: '',
-      phase: 'running',
-      results: entries.map(entry => {
-        if (entry.kind === 'refused') return { id: entry.id, phase: 'error', error: entry.error }
-        const unsafe = entry.kind === 'migrate'
-          ? unsafeSpecReason(entry.id) ?? unsafeSpecReason(entry.targetId) ?? unsafeSpecReason(entry.targetSpec)
-          : unsafeSpecReason(`${entry.id}@${entry.version}`)
-        if (unsafe !== undefined) return { id: entry.id, phase: 'error', error: unsafe }
-        const targetVersion = entry.kind === 'migrate' ? entry.targetVersion : entry.version
-        return { id: entry.id, targetVersion, phase: 'pending' }
-      }),
-    }
-    this.jobs.set(job.id, job)
-    this.enqueue(async () => {
-      const native = this.nativeManager()
-      const results = job.results ?? []
-      for (const [index, entry] of entries.entries()) {
-        const row = results[index]
-        if (row === undefined || row.phase === 'error' || entry.kind === 'refused') continue
-        job.current = entry.id
-        row.phase = 'running'
-        const child = entry.kind === 'migrate'
-          ? this.newMigrationJob(entry.id, entry.targetId, entry.targetVersion, entry.targetSpec)
-          : this.newUpdateJob(entry.id, entry.version)
-        this.jobs.set(child.id, child)
-        if (entry.kind === 'migrate') await this.settleMigrationJob(child)
-        else await this.settleUpdateJob(child, native)
-        if (child.phase === 'done') {
-          row.phase = 'done'
-          row.landed = child.plugin?.version ?? (entry.kind === 'migrate' ? entry.targetVersion : entry.version)
-          if (child.restartRequired !== undefined && child.restartRequired.length > 0) row.restartRequired = true
-        } else {
-          row.phase = 'error'
-          row.error = child.error ?? 'plugin-manager: 更新失败'
-        }
-      }
-      job.current = undefined
-      job.phase = 'done'
-      this.retainFinished(job.id)
-    })
-    return { jobId: job.id }
+    return this.jobs.updateAll(entries)
   }
 
-  private async settleUpdateJob(job: GatewayJob, native: NativePluginManager | undefined = this.nativeManager()): Promise<void> {
+  migrate(sourceId: string, targetId: string, targetVersion: string, targetSpec: string, expected?: GatewayUpdateExpectation): { jobId: string } {
+    return this.jobs.submit({ kind: 'migrate', id: sourceId, targetId, targetVersion, targetSpec, expected })
+  }
+
+  remove(id: string): { jobId: string } {
+    return this.jobs.submit({ kind: 'remove', spec: id })
+  }
+
+  status(jobId: string): GatewayJob | undefined {
+    return this.jobs.status(jobId)
+  }
+
+  lastUpdateFailed(id: string, version: string): boolean {
+    return this.jobs.lastUpdateFailed(id, version)
+  }
+
+  private async executeJob(job: GatewayJob, expected?: GatewayUpdateExpectation): Promise<void> {
+    let failure = 'unexpected gateway failure'
     try {
-      if (native !== undefined) {
-        await this.runNativeUpdate(job, native)
+      if (job.action === 'migrate') {
+        failure = 'unexpected migration failure'
+        await this.runMigration(job, expected)
+        return
+      }
+      const native = this.nativeManager()
+      const before = await this.capture('before')
+      if (job.action === 'update' && job.targetId !== undefined) {
+        await this.assertCurrent(before, job.targetId, expected, this.lastUpdateFailed(job.targetId, job.targetVersion ?? ''))
+        this.jobs.markUpdateAttempt(job)
+      } else if (job.action === 'remove' && !Object.hasOwn(before.dependencies, job.spec)) {
+        throw new Error(`plugin-manager: plugin ${job.spec} is not installed`)
+      }
+      if (native === undefined) {
+        const remove = job.action === 'remove'
+        const args = ['plugin', '--profile', this.facts.profileName, remove ? 'remove' : 'add', job.spec]
+        await this.runInner(job, args, remove ? REMOVE_TIMEOUT_MS : ADD_TIMEOUT_MS, before)
+      } else if (job.action === 'update') {
+        failure = '官方插件管理器更新失败'
+        await this.runNativeUpdate(job, native, before)
+      } else if (job.action === 'install') {
+        failure = '官方插件管理器安装失败'
+        await this.runNativeInstall(job, native, before)
       } else {
-        await this.runInner(job, ['plugin', '--profile', this.facts.profileName, 'add', job.spec], ADD_TIMEOUT_MS)
+        failure = '官方插件管理器卸载失败'
+        await this.runNativeRemove(job, native, before)
       }
     } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error)
-      job.phase = 'error'
-      job.error = native !== undefined
-        ? `plugin-manager: 官方插件管理器更新失败：${reason}`
-        : `plugin-manager: unexpected gateway failure: ${reason}`
+      job.error = `plugin-manager: ${failure}: ${error instanceof Error ? error.message : String(error)}`
     }
-    this.retainFinished(job.id)
-  }
-
-  private enqueueNativeInstall(job: GatewayJob, native: NativePluginManager): void {
-    this.enqueue(async () => {
-      try {
-        await this.runNativeInstall(job, native)
-      } catch (error) {
-        job.phase = 'error'
-        job.error = `plugin-manager: 官方插件管理器安装失败：${error instanceof Error ? error.message : String(error)}`
-      }
-      this.retainFinished(job.id)
-    })
   }
 
   // Native install resolves successfully even on refusal, so inspect the verdict and verify the profile changed.
-  private async runNativeInstall(job: GatewayJob, native: NativePluginManager): Promise<void> {
-    const before = await this.capture()
+  private async runNativeInstall(job: GatewayJob, native: NativePluginManager, before: CapturedState): Promise<void> {
     const verdict = await native.installBundle(job.spec, { enabled: true, requestId: job.id })
     const refusal = nativeManagerFailure(verdict)
     if (refusal !== undefined) {
-      job.phase = 'error'
       job.error = `plugin-manager: 官方插件管理器安装失败：${refusal}`
       return
     }
     const after = await this.capture()
-    const name = this.newDependency(before, after)
+    const name = this.newDependency(before, after, job.spec)
     if (name === undefined) {
-      job.phase = 'error'
       job.error = 'plugin-manager: 官方插件管理器报告成功，但 profile 未新增任何依赖（安装未生效）'
       return
     }
-    const manifest = await readProfileManifest(this.facts.packageJsonPath)
-    job.plugin = await buildPluginRow(this.facts, name, manifest.dependencies[name] ?? job.spec, after.layer.rows)
-    job.conflicts = significantChanges(diffLayer(before.layer, after.layer)).map(change => ({
-      id: change.id,
-      name: change.id,
-      from: change.from,
-      to: change.to,
-    }))
-    job.phase = 'done'
+    job.plugin = await buildPluginRow(this.facts, name, after.dependencies[name], after.layer.rows)
+    job.conflicts = significantChanges(diffLayer(before.layer, after.layer)).map(controlChange)
   }
 
   // Native update owns replacement and rollback; this path only restores bundle order and retries one bundle-in-use refusal.
-  private async runNativeUpdate(job: GatewayJob, native: NativePluginManager): Promise<void> {
+  private async runNativeUpdate(job: GatewayJob, native: NativePluginManager, before: CapturedState): Promise<void> {
     const targetId = job.targetId
     const targetVersion = job.targetVersion
     if (targetId === undefined || targetVersion === undefined) {
-      job.phase = 'error'
       job.error = 'plugin-manager: update job is missing the target id or version'
       return
     }
     const updateBundle = native.updateBundle?.bind(native)
     if (updateBundle === undefined) {
-      job.phase = 'error'
       job.error = `plugin-manager: 官方插件管理器没有提供 updateBundle（需要 DSH >= 0.2.2-rc.1），无法在该 profile 上更新 ${targetId}`
       return
     }
-    const before = await this.capture()
-    const carried = await readProfileManifest(this.facts.packageJsonPath)
-    const previousSpec = carried.dependencies[targetId]
     // Capture the layer index before the official removal drops the bundle.
-    const index = await this.bundleIndexOf(targetId)
-    const attempt = await this.applyNativeUpdate(updateBundle, targetId, targetVersion, job.id)
+    const index = before.bundles.indexOf(targetId)
+    const attempt = await applyNativeUpdate(updateBundle, targetId, targetVersion, job.id)
     const refusal = nativeUpdateFailure(attempt.outcome)
     if (refusal !== undefined) {
       // A refused removal can deselect the bundle on disk; restore it before reporting failure.
-      if (await this.bundleSelectionLost(targetId)) await this.restoreBundleSelection(native, targetId)
-      job.phase = 'error'
-      job.error = `plugin-manager: 官方插件管理器更新失败：${refusal}${attempt.remedy}${nativeUpdateRestoreNote(attempt.outcome)}`
+      const restore = index < 0 ? '' : await restoreBundleSelection(this.facts.packageJsonPath, native, targetId)
+      job.error = `plugin-manager: 官方插件管理器更新失败：${refusal}${attempt.remedy}${nativeUpdateRestoreNote(attempt.outcome)}${restore}`
       return
     }
     const after = await this.capture()
-    if (!after.dependencies.includes(targetId)) {
-      job.phase = 'error'
+    if (!Object.hasOwn(after.dependencies, targetId)) {
       job.error = 'plugin-manager: 官方插件管理器报告成功，但目标插件未保留在 profile 中（更新未生效）'
       return
     }
-    const manifest = await readProfileManifest(this.facts.packageJsonPath)
-    const updated = await buildPluginRow(this.facts, targetId, manifest.dependencies[targetId] ?? job.spec, after.layer.rows)
+    const updated = await buildPluginRow(this.facts, targetId, after.dependencies[targetId], after.layer.rows)
     if (updated.version !== targetVersion) {
-      job.phase = 'error'
       job.error = `plugin-manager: 官方插件管理器报告成功，但 ${targetId} 仍为 ${updated.version}，预期 ${targetVersion}（更新未生效）`
       return
     }
     // restart-required is a landed update awaiting restart, never a failure.
     if (nativeUpdateRestartRequired(attempt.outcome)) job.restartRequired = [targetId]
-    if (previousSpec !== undefined) await this.restoreBundleIndex(targetId, previousSpec, index)
+    await restoreBundleIndex(this.facts.packageJsonPath, targetId, index)
     // Prune orphan overrides only when composition succeeds; otherwise leave the patch untouched.
     if (await this.pruneOrphanOverrides(job) === undefined) return
     job.plugin = updated
-    job.conflicts = significantChanges(diffLayer(before.layer, after.layer)).map(change => ({
-      id: change.id,
-      name: change.id,
-      from: change.from,
-      to: change.to,
-    }))
-    job.phase = 'done'
-  }
-
-  // The official guard checks after reload, so retry bundle-in-use exactly once and never loop.
-  private async applyNativeUpdate(
-    updateBundle: NonNullable<NativePluginManager['updateBundle']>,
-    targetId: string,
-    targetVersion: string,
-    requestId: string,
-  ): Promise<{ outcome: unknown, remedy: string }> {
-    const first = await updateBundle(targetId, targetVersion, { requestId })
-    if (nativeUpdateRefusalCode(first) !== 'bundle-in-use') return { outcome: first, remedy: '' }
-    const second = await updateBundle(targetId, targetVersion, { requestId })
-    if (nativeUpdateRefusalCode(second) !== 'bundle-in-use') return { outcome: second, remedy: '' }
-    return {
-      outcome: second,
-      remedy: '；该插件仍由当前 DSH 进程加载，重启 DSH 后再执行本次更新即可',
-    }
-  }
-
-  private async bundleIndexOf(name: string): Promise<number | undefined> {
-    try {
-      const manifest = await readProfileManifest(this.facts.packageJsonPath)
-      const index = manifest.bundles.indexOf(name)
-      return index < 0 ? undefined : index
-    } catch {
-      return undefined
-    }
-  }
-
-  // Bundle order controls patch inheritance; restore the replaced bundle's original layer index.
-  private async restoreBundleIndex(name: string, spec: string, index: number | undefined): Promise<void> {
-    if (index === undefined) return
-    try {
-      const manifest = await readProfileManifest(this.facts.packageJsonPath)
-      if (!Object.hasOwn(manifest.dependencies, name)) return
-      if (manifest.bundles.indexOf(name) === index) return
-      await reorderProfileBundle(this.facts.packageJsonPath, name, index)
-    } catch (error) {
-      // The update landed, so an uncorrectable layer order is a warning rather than a failed update.
-      console.warn(`[plugin-manager] 未能恢复 ${name} 的 bundle 顺序（${spec}）：${error instanceof Error ? error.message : String(error)}`)
-    }
-  }
-
-  private async bundleSelectionLost(name: string): Promise<boolean> {
-    try {
-      const manifest = await readProfileManifest(this.facts.packageJsonPath)
-      return Object.hasOwn(manifest.dependencies, name) && !manifest.bundles.includes(name)
-    } catch {
-      return false
-    }
-  }
-
-  private async restoreBundleSelection(native: NativePluginManager, name: string): Promise<void> {
-    if (native.setBundleEnabled === undefined) return
-    try {
-      await native.setBundleEnabled(name, true)
-    } catch (error) {
-      console.warn(`[plugin-manager] 未能恢复 ${name} 的 bundle 启用状态：${error instanceof Error ? error.message : String(error)}`)
-    }
-  }
-
-  migrate(sourceId: string, targetId: string, targetVersion: string, targetSpec: string): { jobId: string } {
-    const job = this.newMigrationJob(sourceId, targetId, targetVersion, targetSpec)
-    this.jobs.set(job.id, job)
-    const unsafe = unsafeSpecReason(sourceId) ?? unsafeSpecReason(targetId) ?? unsafeSpecReason(targetSpec)
-    if (unsafe !== undefined) {
-      job.phase = 'error'
-      job.error = unsafe
-      this.retainFinished(job.id)
-      return { jobId: job.id }
-    }
-    this.enqueue(() => this.settleMigrationJob(job))
-    return { jobId: job.id }
-  }
-
-  private newMigrationJob(sourceId: string, targetId: string, targetVersion: string, targetSpec: string): GatewayJob {
-    return {
-      id: `job-${++this.counter}`,
-      action: 'migrate',
-      spec: targetSpec,
-      sourceId,
-      targetId,
-      targetVersion,
-      targetSpec,
-      phase: 'running',
-    }
-  }
-
-  private async settleMigrationJob(job: GatewayJob): Promise<void> {
-    try {
-      await this.runMigration(job)
-    } catch (error) {
-      if (job.phase !== 'error') {
-        job.phase = 'error'
-        job.error = `plugin-manager: unexpected migration failure: ${error instanceof Error ? error.message : String(error)}`
-      }
-    }
-    this.retainFinished(job.id)
-  }
-
-  remove(id: string): { jobId: string } {
-    const job: GatewayJob = { id: `job-${++this.counter}`, action: 'remove', spec: id, phase: 'running' }
-    this.jobs.set(job.id, job)
-    const unsafe = unsafeSpecReason(id)
-    if (unsafe !== undefined) {
-      job.phase = 'error'
-      job.error = unsafe
-      this.retainFinished(job.id)
-      return { jobId: job.id }
-    }
-    const native = this.nativeManager()
-    if (native !== undefined) {
-      this.enqueueNativeRemove(job, native)
-      return { jobId: job.id }
-    }
-    this.enqueue(() => this.run(job, ['plugin', '--profile', this.facts.profileName, 'remove', id], REMOVE_TIMEOUT_MS))
-    return { jobId: job.id }
-  }
-
-  private enqueueNativeRemove(job: GatewayJob, native: NativePluginManager): void {
-    this.enqueue(async () => {
-      try {
-        await this.runNativeRemove(job, native)
-      } catch (error) {
-        job.phase = 'error'
-        job.error = `plugin-manager: 官方插件管理器卸载失败：${error instanceof Error ? error.message : String(error)}`
-      }
-      this.retainFinished(job.id)
-    })
+    job.conflicts = significantChanges(diffLayer(before.layer, after.layer)).map(controlChange)
   }
 
   // Native removal resolves on refusal, so inspect the verdict and verify the dependency disappeared.
-  private async runNativeRemove(job: GatewayJob, native: NativePluginManager): Promise<void> {
-    const before = await this.capture()
+  private async runNativeRemove(job: GatewayJob, native: NativePluginManager, before: CapturedState): Promise<void> {
     const verdict = await native.removeBundle(job.spec)
     const refusal = nativeManagerFailure(verdict)
     if (refusal !== undefined) {
-      job.phase = 'error'
       job.error = `plugin-manager: 官方插件管理器卸载失败：${refusal}`
       return
     }
     const after = await this.capture()
-    const name = before.dependencies.find(candidate => !after.dependencies.includes(candidate))
-    if (name === undefined) {
-      job.phase = 'error'
+    if (Object.hasOwn(after.dependencies, job.spec)) {
       job.error = 'plugin-manager: 官方插件管理器报告成功，但依赖仍在 profile 中（卸载未生效）'
       return
     }
-    job.plugin = await this.rowFor('remove', job.spec, before, after)
-    job.conflicts = significantChanges(diffLayer(before.layer, after.layer)).map(change => ({
-      id: change.id,
-      name: change.id,
-      from: change.from,
-      to: change.to,
-    }))
-    job.phase = 'done'
+    job.plugin = await buildPluginRow(this.facts, job.spec, before.dependencies[job.spec], after.layer.rows)
+    job.conflicts = significantChanges(diffLayer(before.layer, after.layer)).map(controlChange)
   }
 
-  status(jobId: string): GatewayJob | undefined {
-    const job = this.jobs.get(jobId)
-    if (job === undefined) return undefined
-    return {
-      ...job,
-      conflicts: job.conflicts === undefined ? undefined : [...job.conflicts],
-      notices: job.notices === undefined ? undefined : [...job.notices],
-      restartRequired: job.restartRequired === undefined ? undefined : [...job.restartRequired],
-      warnings: job.warnings === undefined ? undefined : [...job.warnings],
-      results: job.results === undefined ? undefined : job.results.map(row => ({ ...row })),
-    }
+  private async capture(phase: 'before' | 'after' = 'after'): Promise<CapturedState> {
+    const patchText = await readPatchText(this.facts.patchPath)
+    // A broken before-state patch must not block a mutation; the CLI owns the write error.
+    const { defaults: rows } = inspectBundlePatch(patchText, phase === 'before' ? undefined : this.facts.patchPath)
+    const manifest = await readProfileManifest(this.facts.packageJsonPath)
+    return { ...manifest, layer: { rows, bundles: manifest.bundles }, patchText }
   }
 
-  // A newest failed update at the current version must remain retryable instead of becoming already-latest.
-  lastUpdateFailed(id: string, version: string): boolean {
-    for (let index = this.finishedOrder.length - 1; index >= 0; index -= 1) {
-      const jobId = this.finishedOrder[index]
-      if (jobId === undefined) continue
-      const job = this.jobs.get(jobId)
-      if (job === undefined || job.action !== 'update' || job.targetId !== id) continue
-      return job.phase === 'error' && job.targetVersion === version
+  // A route may have planned against a profile that changed while this job was queued.
+  private async assertCurrent(before: CapturedState, id: string, expected?: ExpectedPackage, repair = false): Promise<InstalledPluginItem> {
+    if (!Object.hasOwn(before.dependencies, id)) throw new Error(`plugin-manager: plugin ${id} is not installed`)
+    const spec = before.dependencies[id]
+    const current = await buildPluginRow(this.facts, id, spec, before.layer.rows, repair)
+    if (expected !== undefined && (spec !== expected.spec || current.version !== expected.version || current.version === 'unknown')) {
+      throw new Error(`plugin-manager: ${id} changed; check for updates again`)
     }
-    return false
+    return current
   }
 
-  private async capture(): Promise<CapturedState> {
-    const rows = new Map<string, boolean>()
-    let patchText = '[]\n'
-    try {
-      patchText = await readFile(this.facts.patchPath, 'utf8')
-    } catch {
-      patchText = '[]\n'
-    }
-    try {
-      const { root } = parsePatch(patchText, this.facts.patchPath)
-      for (const item of root.items) {
-        const id = bareRowId(item)
-        if (id !== undefined) rows.set(id, bareRowEnabled(item))
-      }
-    } catch {
-      // A broken before-state patch must not block a mutation; the CLI owns the write error.
-    }
-    let bundles: string[] = []
-    let dependencies: string[] = []
-    try {
-      const manifest = await readProfileManifest(this.facts.packageJsonPath)
-      bundles = manifest.bundles
-      dependencies = Object.keys(manifest.dependencies)
-    } catch {
-      bundles = []
-      dependencies = []
-    }
-    return { layer: { rows, bundles }, bundles, patchText, dependencies }
-  }
-
-  private async rowFor(action: 'install' | 'remove', spec: string, before: CapturedState, after: CapturedState): Promise<InstalledPluginItem | undefined> {
-    let targetName: string | undefined
-    if (action === 'install') {
-      targetName = after.dependencies.find(name => !before.dependencies.includes(name))
-    } else {
-      targetName = before.dependencies.find(name => !after.dependencies.includes(name)) ?? spec
-    }
-    if (targetName === undefined) return undefined
-    const specValue = await readProfileManifest(this.facts.packageJsonPath)
-      .then(manifest => manifest.dependencies[targetName as string] ?? spec)
-      .catch(() => spec)
-    return buildPluginRow(this.facts, targetName, specValue, after.layer.rows)
-  }
-
-  private async run(job: GatewayJob, args: string[], timeoutMs: number): Promise<void> {
-    try {
-      await this.runInner(job, args, timeoutMs)
-    } catch (error) {
-      job.phase = 'error'
-      job.error = `plugin-manager: unexpected gateway failure: ${error instanceof Error ? error.message : String(error)}`
-    }
-    this.retainFinished(job.id)
-  }
-
-  private async runInner(job: GatewayJob, args: string[], timeoutMs: number): Promise<void> {
+  private async runInner(job: GatewayJob, args: string[], timeoutMs: number, before: CapturedState): Promise<void> {
     const binary = this.binary()
     if (binary === null) {
-      job.phase = 'error'
       job.error = 'plugin-manager: dsh CLI not found on PATH'
       return
     }
-    const before = await this.capture()
-    const output = createOutputCapture(MAX_OUTPUT_BYTES)
-    const child = this.spawnCli(binary, args)
-    child.stdout?.on('data', (chunk: Buffer) => { capture(chunk, output) })
-    child.stderr?.on('data', (chunk: Buffer) => { capture(chunk, output) })
-    const code = await awaitCliExit(child, output, timeoutMs)
-    const tail = output.read().trim()
+    const { code, output } = await this.runCli(binary, args, timeoutMs)
+    const tail = output.trim()
     // pnpm's ignored-build exit arrives after the profile write, so landing is decided from the profile.
     const tolerated: TolerableExit | undefined =
-      code !== 0 && reportsIgnoredBuilds(tail) ? { code, output: tail } : undefined
+      code !== null && code > 0 && reportsIgnoredBuilds(tail) ? { code, output: tail } : undefined
     if (code !== 0 && tolerated === undefined) {
-      job.phase = 'error'
       job.error = tail === '' ? `plugin-manager: dsh plugin ${job.action} exited with code ${String(code)}` : tail
       return
     }
@@ -1296,22 +488,29 @@ export class CliGateway {
     }
     const conflicts = significantChanges(diffLayer(before.layer, after.layer))
     if (job.action === 'install') {
-      const name = this.newDependency(before, after)
+      const name = this.newDependency(before, after, job.spec)
       if (name === undefined) {
         // Neither a zero nor a tolerated exit proves an install landed.
-        job.phase = 'error'
         job.error = tolerated?.output ?? 'plugin-manager: dsh plugin add 报告成功，但 profile 未新增任何依赖（安装未生效）'
         return
       }
       // A dependency without bundle selection is a half mount even when the pnpm exit is tolerated.
       if (await this.bundleSelectionMissing(name, reconciledBundles)) {
-        job.phase = 'error'
         job.error = this.halfMountError(name, 'dsh plugin add 只写入了依赖，', tolerated)
         return
       }
+      let claimed: string[]
+      let installed: InstalledPluginItem
+      try {
+        claimed = await claimedEntryIdsOf(this.facts, name)
+        installed = await buildPluginRow(this.facts, name, after.dependencies[name], after.layer.rows)
+      } catch (error) {
+        await this.rollbackInstall(job, name, `无法读取新增包 ${name} 的补丁：${error instanceof Error ? error.message : String(error)}`, conflicts)
+        return
+      }
       // A duplicate entry id is boot-blocking; roll back the new package instead of disabling shared rows.
-      const duplicate = await this.detectDuplicateClaims(before, after)
-      if (duplicate !== undefined) {
+      const duplicate = await this.detectDuplicateClaims(name, claimed, after)
+      if (duplicate.ids.length > 0) {
         await this.rollbackInstall(job, name, `与现有插件的入口 id 冲突（${duplicate.ids.join(', ')}）`, conflicts)
         return
       }
@@ -1321,54 +520,42 @@ export class CliGateway {
         await this.rollbackInstall(job, name, `入口引用了不可解析的包（${missing.join(', ')}）`, conflicts)
         return
       }
-      await this.verifyBoot(job, before, after, conflicts)
-      if (job.phase === 'error') return
+      await this.verifyBoot(job, conflicts, { name, claimed })
+      if (job.error !== undefined) return
+      if (duplicate.unreadable !== undefined) throw duplicate.unreadable
+      job.plugin = installed
     } else if (job.action === 'update') {
       const targetId = job.targetId
       const targetVersion = job.targetVersion
-      if (targetId === undefined || targetVersion === undefined || !after.dependencies.includes(targetId)) {
-        job.phase = 'error'
+      if (targetId === undefined || targetVersion === undefined || !Object.hasOwn(after.dependencies, targetId)) {
         job.error = tolerated?.output ?? 'plugin-manager: dsh plugin add 报告成功，但目标插件未保留在 profile 中（更新未生效）'
         return
       }
-      const manifest = await readProfileManifest(this.facts.packageJsonPath)
-      const updated = await buildPluginRow(this.facts, targetId, manifest.dependencies[targetId] ?? job.spec, after.layer.rows)
+      const updated = await buildPluginRow(this.facts, targetId, after.dependencies[targetId], after.layer.rows)
       if (updated.version !== targetVersion) {
-        job.phase = 'error'
         job.error = tolerated?.output ?? `plugin-manager: dsh plugin add 报告成功，但 ${targetId} 仍为 ${updated.version}，预期 ${targetVersion}（更新未生效）`
         return
       }
       // A patch-row-mounted replacement was never selected, so its missing selection is not a loss.
       if (await this.bundleSelectionMissing(targetId, reconciledBundles, before.bundles.includes(targetId))) {
-        job.phase = 'error'
         job.error = this.halfMountError(targetId, 'dsh plugin add 更新了版本，但 ', tolerated)
         return
       }
       job.plugin = updated
-      const boot = await this.verifyBoot(job, before, after, conflicts)
-      if (job.phase === 'error') return
+      const boot = await this.verifyBoot(job, conflicts)
+      if (job.error !== undefined) return
       // The composed target profile decides which override ids still exist after an update; skip truncated dumps.
       if (boot !== undefined && !boot.trimmed && await this.pruneOrphanOverrides(job, boot.dump) === undefined) return
     } else {
       // A removal is done only when the dependency disappeared from the profile.
-      const removed = before.dependencies.find(candidate => !after.dependencies.includes(candidate))
-      if (removed === undefined) {
-        job.phase = 'error'
+      if (Object.hasOwn(after.dependencies, job.spec)) {
         job.error = tolerated?.output ?? 'plugin-manager: dsh plugin remove 报告成功，但依赖仍在 profile 中（卸载未生效）'
         return
       }
+      job.plugin = await buildPluginRow(this.facts, job.spec, before.dependencies[job.spec], after.layer.rows)
     }
-    job.conflicts = conflicts.map(change => ({
-      id: change.id,
-      name: change.id,
-      from: change.from,
-      to: change.to,
-    }))
-    if (job.action === 'install' || job.action === 'remove') {
-      job.plugin = await this.rowFor(job.action, job.spec, before, after)
-    }
+    job.conflicts = conflicts.map(controlChange)
     if (tolerated !== undefined) this.recordToleratedExit(job, tolerated)
-    job.phase = 'done'
   }
 
   // Keep pnpm's tolerated diagnostic on a done job so the accepted non-zero exit remains observable.
@@ -1384,7 +571,7 @@ export class CliGateway {
     try {
       const strip = await duplicateMountBundles(
         this.facts,
-        { patchText: before.patchText, dependencies: before.dependencies, rowEnabled: before.layer.rows },
+        { patchText: before.patchText, dependencies: Object.keys(before.dependencies), rowEnabled: before.layer.rows },
         before.layer.bundles,
         after.layer.bundles,
       )
@@ -1392,23 +579,22 @@ export class CliGateway {
       await stripProfileBundles(this.facts.packageJsonPath, strip)
       return strip
     } catch (error) {
-      job.phase = 'error'
       job.error = `plugin-manager: 重复挂载保护写回失败：${error instanceof Error ? error.message : String(error)}（profile 的 dsh.profile.bundles 可能仍处于重复挂载状态，下次启动前请手动检查 ${this.facts.packageJsonPath}）`
       return undefined
     }
   }
 
   // --dump-config is read-only and binds no port, so it is safe as a boot preflight on every runtime.
+  private dumpProfile(binary: string) {
+    return this.runCli(binary, ['--profile', this.facts.profileName, '--dump-config'], 90_000, MAX_DUMP_CONFIG_BYTES)
+  }
+
   private async compositionOf(): Promise<string | undefined> {
     const binary = this.binary()
     if (binary === null) return undefined
     try {
-      const output = createOutputCapture(MAX_DUMP_CONFIG_BYTES)
-      const child = this.spawnCli(binary, ['--profile', this.facts.profileName, '--dump-config'])
-      child.stdout?.on('data', (chunk: Buffer) => { capture(chunk, output) })
-      child.stderr?.on('data', (chunk: Buffer) => { capture(chunk, output) })
-      const code = await awaitCliExit(child, output, 90_000)
-      return code === 0 && !output.trimmed() ? output.read() : undefined
+      const dump = await this.dumpProfile(binary)
+      return dump.code === 0 && !dump.trimmed ? dump.output : undefined
     } catch {
       return undefined
     }
@@ -1474,8 +660,10 @@ export class CliGateway {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
         return undefined
       }
-      for (const row of insertRowsOf(text)) {
+      for (const row of inspectBundlePatch(text, join(dir, 'cordis.patch.yml')).insertRows) {
         if (row.id === undefined || row.name === undefined) continue
+        const prior = names.get(row.id)
+        if (prior !== undefined && prior !== row.name) return undefined
         names.set(row.id, row.name)
       }
     }
@@ -1484,6 +672,7 @@ export class CliGateway {
 
   // Include semantics skip rows whose name differs from the inserted entry, so renamed packages leave dead overrides.
   async repairProfileRowNames(): Promise<Array<{ id: string; from: string; to: string }>> {
+    if (this.jobs.restartPending) return []
     return await this.withMutationLock(() => this.repairProfileRowNamesLocked())
   }
 
@@ -1504,7 +693,7 @@ export class CliGateway {
       return []
     }
     if (repaired.repaired.length === 0) return []
-    await (this.deps.writePatch ?? writePatchAtomic)(this.facts.patchPath, repaired.text)
+    await (this.deps.writePatch ?? writePatchAtomic)(this.facts.patchPath, repaired.text, text)
     return repaired.repaired
   }
 
@@ -1539,11 +728,10 @@ export class CliGateway {
     }
     if (pruned.pruned.length === 0) return []
     try {
-      await (this.deps.writePatch ?? writePatchAtomic)(this.facts.patchPath, pruned.text)
+      await (this.deps.writePatch ?? writePatchAtomic)(this.facts.patchPath, pruned.text, text)
       return pruned.pruned
     } catch (error) {
-      job.phase = 'error'
-      job.error = `plugin-manager: 失效行覆盖清理写回失败：${error instanceof Error ? error.message : String(error)}（备份在 ${this.facts.patchPath}.bak-plugin-manager，下次启动前请手动检查 ${this.facts.patchPath}）`
+      job.error = `plugin-manager: 失效行覆盖清理写回失败：${error instanceof Error ? error.message : String(error)}（备份路径为 ${this.facts.patchPath}.bak-plugin-manager，下次启动前请手动检查 ${this.facts.patchPath}）`
       return undefined
     }
   }
@@ -1554,20 +742,15 @@ export class CliGateway {
     let tail = ''
     const binary = this.binary()
     if (binary !== null) {
-      const output = createOutputCapture(MAX_OUTPUT_BYTES)
-      const child = this.spawnCli(binary, ['plugin', '--profile', this.facts.profileName, 'remove', name])
-      child.stdout?.on('data', (chunk: Buffer) => { capture(chunk, output) })
-      child.stderr?.on('data', (chunk: Buffer) => { capture(chunk, output) })
-      const code = await awaitCliExit(child, output, REMOVE_TIMEOUT_MS)
-      rolledBack = code === 0
-      tail = output.read().trim()
+      const removal = await this.runCli(binary, ['plugin', '--profile', this.facts.profileName, 'remove', name], REMOVE_TIMEOUT_MS)
+      rolledBack = removal.code === 0 && !Object.hasOwn((await this.capture()).dependencies, name)
+      tail = removal.output.trim()
     }
-    job.phase = 'error'
     job.error = rolledBack
       ? `plugin-manager: ${reason}，已自动回滚 ${name}`
       : `plugin-manager: ${reason}；自动回滚失败，请手动执行 dsh plugin --profile ${this.facts.profileName} remove ${name}${tail === '' ? '' : `：\n${tail}`}`
-    conflicts.push({ id: name, from: 'enabled', to: 'uninstalled' })
-    job.conflicts = conflicts.map(change => ({ id: change.id, name: change.id, from: change.from, to: change.to }))
+    if (rolledBack) conflicts.push({ id: name, from: 'enabled', to: 'uninstalled' })
+    job.conflicts = conflicts.map(controlChange)
   }
 
   // Static resolution cannot prove import-time success, but it catches insert names absent from every reachable node_modules.
@@ -1592,8 +775,13 @@ export class CliGateway {
     return missing
   }
 
-  private newDependency(before: CapturedState, after: CapturedState): string | undefined {
-    return after.dependencies.find(name => !before.dependencies.includes(name))
+  private newDependency(before: CapturedState, after: CapturedState, spec: string): string | undefined {
+    const added = Object.keys(after.dependencies).filter(name => !Object.hasOwn(before.dependencies, name))
+    const separator = spec.indexOf('@', 1)
+    const name = separator < 0 ? spec : spec.slice(0, separator)
+    if (isValidNpmPackageName(name)) return added.includes(name) ? name : undefined
+    if (added.length > 1) throw new Error('plugin-manager: multiple new dependencies; cannot identify the installed package')
+    return added[0]
   }
 
   // A bundle-declaring dependency is mounted only through dsh.profile.bundles; missing selection is a half mount.
@@ -1614,54 +802,42 @@ export class CliGateway {
       : `plugin-manager: ${reason}：\n${tolerated.output}`
   }
 
-  private claimedEntriesOf(name: string): Promise<string[]> {
-    return claimedEntryIdsOf(this.facts, name)
-  }
-
-  private async detectDuplicateClaims(before: CapturedState, after: CapturedState): Promise<{ name: string; ids: string[] } | undefined> {
-    const name = this.newDependency(before, after)
-    if (name === undefined) return undefined
-    const claimed = await this.claimedEntriesOf(name)
-    const taken = new Set<string>(after.layer.rows.keys())
-    for (const dep of after.dependencies) {
+  private async detectDuplicateClaims(name: string, claimed: string[], after: CapturedState) {
+    const taken = new Set(declaredRowIds(after.patchText, this.facts.patchPath))
+    let unreadable: unknown
+    for (const dep of Object.keys(after.dependencies)) {
       if (dep === name) continue
-      for (const id of await this.claimedEntriesOf(dep)) taken.add(id)
+      try {
+        for (const id of await claimedEntryIdsOf(this.facts, dep)) taken.add(id)
+      } catch (error) {
+        // A damaged neighbor cannot rule out a conflict with another, readable owner.
+        unreadable ??= error
+      }
     }
-    const overlap = overlappingIds(claimed, taken)
-    if (overlap.length === 0) return undefined
-    return { name, ids: overlap }
+    return { ids: overlappingIds(claimed, taken), unreadable }
   }
 
   // Boot preflight composes without binding a port; implicate the new plugin before rolling it back.
   private async verifyBoot(
     job: GatewayJob,
-    before: CapturedState,
-    after: CapturedState,
     conflicts: LayerChange[],
+    installed?: { name: string; claimed: string[] },
   ): Promise<{ dump: string; trimmed: boolean } | undefined> {
     const binary = this.binary()
     if (binary === null) return undefined
-    const name = this.newDependency(before, after)
-    const verifyOutput = createOutputCapture(MAX_DUMP_CONFIG_BYTES)
-    const child = this.spawnCli(binary, ['--profile', this.facts.profileName, '--dump-config'])
-    child.stdout?.on('data', (chunk: Buffer) => { capture(chunk, verifyOutput) })
-    child.stderr?.on('data', (chunk: Buffer) => { capture(chunk, verifyOutput) })
-    const code = await awaitCliExit(child, verifyOutput, 90_000)
-    const dump = verifyOutput.read()
-    if (code === 0) return { dump, trimmed: verifyOutput.trimmed() }
+    const { code, output: dump, trimmed } = await this.dumpProfile(binary)
+    if (code === 0) return { dump, trimmed }
     const tail = dump.trim()
-    if (name === undefined) {
-      job.phase = 'error'
+    if (installed === undefined) {
       job.error = tail === '' ? 'plugin-manager: boot preflight failed' : tail
       return undefined
     }
-    const claimed = await this.claimedEntriesOf(name)
+    const { name, claimed } = installed
     const implicated = tail.includes(name) || claimed.some(id => tail.includes(id))
     if (implicated) {
       // Roll back the new owner instead of disabling shared rows, which cannot cover every failure shape.
       await this.rollbackInstall(job, name, `启动预检失败${tail === '' ? '' : `：\n${tail}`}`, conflicts)
     } else {
-      job.phase = 'error'
       job.error = tail === ''
         ? 'plugin-manager: 启动预检失败（与本次安装无关）'
         : `plugin-manager: 启动预检失败（与本次安装无关）：\n${tail}`

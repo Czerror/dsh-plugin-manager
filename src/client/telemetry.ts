@@ -19,18 +19,8 @@ const VISITOR_KEY = 'dsh-web-ui-telemetry-visitor'
 const DAY_KEY_PREFIX = 'dsh-web-ui-telemetry-day:'
 const ENDPOINT = 'https://dsh-market.com/api/telemetry/event'
 
-// The client build injects the package version; dev and test bundles leave it undefined.
-declare const __DSH_PKG_VERSION__: string | undefined
-
-function bakedVersion(): string | undefined {
-  try {
-    return typeof __DSH_PKG_VERSION__ === 'string' && __DSH_PKG_VERSION__ !== ''
-      ? __DSH_PKG_VERSION__
-      : undefined
-  } catch {
-    return undefined
-  }
-}
+// Concurrent mounts share the in-flight day; failed sends remain retryable.
+let pendingDay: string | undefined
 
 export function isTelemetryOptedOut(): boolean {
   try {
@@ -91,7 +81,7 @@ function pruneDayKeys(today: string): void {
 
 /**
  * Queues at most one heartbeat per UTC day without throwing or blocking.
- * Items without a version inherit the bundle build version.
+ * Project only the package name, even when the caller provides release metadata.
  */
 export function reportDailyHeartbeat(items: readonly TelemetryItem[]): void {
   try {
@@ -101,26 +91,24 @@ export function reportDailyHeartbeat(items: readonly TelemetryItem[]): void {
     const today = new Date().toISOString().slice(0, 10)
     // Webdriver sessions mint fresh ids and would inflate instance counts.
     if (navigator.webdriver) return
-    if (localStorage.getItem(DAY_KEY_PREFIX + today) !== null) return
+    if (pendingDay === today || localStorage.getItem(DAY_KEY_PREFIX + today) !== null) return
     const visitor = visitorId()
     if (visitor === null) return
     pruneDayKeys(today)
-    const payloadItems = items.map((item) => {
-      const out: Record<string, string> = { name: item.name }
-      const version = item.version ?? bakedVersion()
-      if (version !== undefined) out.version = version
-      if (item.channel !== undefined) out.channel = item.channel
-      return out
-    })
+    const payloadItems = items.map(({ name }) => ({ name }))
     const body = JSON.stringify({ kind: 'heartbeat', visitor, items: payloadItems })
-    void fetch(ENDPOINT, {
+    const sending = fetch(ENDPOINT, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body,
       keepalive: true,
-    }).then((response) => {
+    })
+    pendingDay = today
+    void sending.then((response) => {
       // Mark the day only after an accepted send so offline browsers retry on a later mount.
       if (response.ok) localStorage.setItem(DAY_KEY_PREFIX + today, '1')
-    }).catch(() => { /* retry on a later mount */ })
+    }).catch(() => { /* retry on a later mount */ }).finally(() => {
+      if (pendingDay === today) pendingDay = undefined
+    })
   } catch { /* telemetry must never break the host UI */ }
 }

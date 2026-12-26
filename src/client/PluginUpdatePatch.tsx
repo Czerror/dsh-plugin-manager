@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
-import type { InstallProgressItem, PluginUpdateItem, PluginUpdateResult } from '../core/protocol.ts'
+import { JOB_WAIT_MS, type InstallProgressItem, type PluginUpdateItem, type PluginUpdateResult } from '../core/protocol.ts'
 import { isUpdateIgnored, type IgnoredPluginUpdate } from '../core/updates.ts'
-import { displayMinimumVersion } from '../core/version.ts'
-import { forgetIgnoredUpdate, loadIgnoredUpdates, rememberIgnoredUpdate, saveIgnoredUpdates } from './ignored-updates.ts'
+import { subscribeBodyInvalidations } from './body-mutations.ts'
+import { forgetIgnoredUpdate, loadIgnoredUpdates, rememberIgnoredUpdate, saveIgnoredUpdates, useIgnoredUpdates } from './ignored-updates.ts'
+import { compatibilityText, dshGateOf, migrationText, useUpdateAction } from './update-view.ts'
 import css from './plugin-manager.module.css'
 
 export const NATIVE_VERSIONS_SELECTOR = '[data-plugin-versions]'
@@ -12,10 +13,7 @@ function hasNativeVersionsSection(): boolean {
   return typeof document !== 'undefined' && document.querySelector(NATIVE_VERSIONS_SELECTOR) !== null
 }
 
-function ignoredForPackage(packageName: string | undefined): IgnoredPluginUpdate[] {
-  if (packageName === undefined) return []
-  return loadIgnoredUpdates().filter(entry => entry.id === packageName)
-}
+export { dshGateOf, type DshGate } from './update-view.ts'
 
 // Progress uses one compositor-scaled custom property instead of relayout.
 const PROGRESS_VARIABLE = '--plugin-manager-progress'
@@ -52,10 +50,10 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
 
 export interface PluginUpdatePatchInjected {
   isLoopback: boolean
-  checkUpdates: () => Promise<PluginUpdateItem[]>
+  checkUpdates: (signal?: AbortSignal) => Promise<PluginUpdateItem[]>
   // A landed update that needs a restart is still a successful update.
-  update: (id: string) => Promise<PluginUpdateResult>
-  status: () => Promise<InstallProgressItem>
+  update: (id: string, signal?: AbortSignal) => Promise<PluginUpdateResult>
+  status: (signal?: AbortSignal) => Promise<InstallProgressItem>
 }
 
 export type PluginUpdatePatchProps =
@@ -63,73 +61,51 @@ export type PluginUpdatePatchProps =
   & PropsLocale<'settings.pluginManager'>
   & InjectFace<PluginUpdatePatchInjected>
 
-function messageOf(error: unknown): string {
-  if (error instanceof AggregateError) {
-    const details = error.errors.map(messageOf).join('; ')
-    return details === '' ? error.message : `${error.message}: ${details}`
-  }
-  return error instanceof Error ? error.message : String(error)
-}
-
 function progressLabel(progress: InstallProgressItem, t: PluginUpdatePatchProps['t']): string {
+  if (progress.stage === 'fetch') return t('fetching')
+  if (progress.stage === 'extract') return t('extracting')
   if (progress.stage === 'write') return t('writing')
   return progress.percent === undefined ? t('downloading') : t('downloadingPercent', { percent: String(progress.percent) })
 }
 
-// Only a blocked row with hostVersion was compared; an absent hostVersion means unverified.
-export type DshGate = 'open' | 'below-minimum' | 'unverified'
-
-export function dshGateOf(item: Pick<PluginUpdateItem, 'compatible' | 'hostVersion'> | undefined): DshGate {
-  if (item?.compatible !== false) return 'open'
-  return item.hostVersion === undefined ? 'unverified' : 'below-minimum'
-}
-
 // Checking is explicit because one check reads every installed registry manifest.
 export function PluginUpdatePatch(props: PluginUpdatePatchProps) {
-  const { t, subject, isLoopback, checkUpdates, update, status } = props
+  const { subject } = props
+  if (subject.kind !== 'bundle' || !subject.pkg.installed) return null
+  return <BundleUpdates key={subject.pkg.name} {...props} name={subject.pkg.name} />
+}
+
+function BundleUpdates(props: PluginUpdatePatchProps & { name: string }) {
+  const { t, name, isLoopback, checkUpdates, update, status } = props
 
   const [checked, setChecked] = useState(false)
   const [found, setFound] = useState<PluginUpdateItem | undefined>(undefined)
-  const [ignored, setIgnored] = useState(false)
-  const [busy, setBusy] = useState<'check' | 'update' | undefined>(undefined)
-  const [error, setError] = useState<string | undefined>(undefined)
+  const rules = useIgnoredUpdates()
+  const ignored = found !== undefined && isUpdateIgnored(found, rules)
   const [progress, setProgress] = useState<InstallProgressItem>({ kind: 'idle', stage: 'fetch' })
   const [dirty, setDirty] = useState(false)
   const [restartRequired, setRestartRequired] = useState<string | undefined>(undefined)
-  // A synchronous guard prevents same-frame double activation.
-  const busyRef = useRef(false)
-
-  const name = subject.kind === 'bundle' ? subject.pkg.name : undefined
-  const installed = subject.kind === 'bundle' && subject.pkg.installed
 
   // Defer to the official Versions section; keep only the restore strip for local ignores.
-  const [nativeVersions, setNativeVersions] = useState<boolean>(hasNativeVersionsSection)
-  const [storedIgnored, setStoredIgnored] = useState<IgnoredPluginUpdate[]>(() => ignoredForPackage(name))
+  const nativeVersions = useSyncExternalStore(subscribeBodyInvalidations, hasNativeVersionsSection, hasNativeVersionsSection)
+  const { busy, busyRef, error, run } = useUpdateAction(isLoopback && !nativeVersions, () => {
+    setFound(undefined)
+    setChecked(false)
+  })
 
   useEffect(() => {
-    setNativeVersions(hasNativeVersionsSection())
-    setStoredIgnored(ignoredForPackage(name))
-    if (typeof document === 'undefined' || document.body === null || typeof MutationObserver !== 'function') {
-      return undefined
-    }
-    const observer = new MutationObserver(() => {
-      setNativeVersions(hasNativeVersionsSection())
-    })
-    observer.observe(document.body, { childList: true, subtree: true })
-    return () => { observer.disconnect() }
-  }, [name])
-
-  useEffect(() => {
-    if (busy !== 'update') {
+    if (busy !== 'update' || !isLoopback || nativeVersions) {
       setProgress({ kind: 'idle', stage: 'fetch' })
       return
     }
-    let stopped = false
+    const deadline = Date.now() + JOB_WAIT_MS
+    const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
     const tick = (delay: number): void => {
       timer = setTimeout(() => {
-        void status().then(snapshot => {
-          if (!stopped && snapshot !== undefined) {
+        if (Date.now() >= deadline) return
+        void status(controller.signal).then(snapshot => {
+          if (!controller.signal.aborted && snapshot !== undefined) {
             setProgress(snapshot)
             tick(400)
           }
@@ -138,19 +114,17 @@ export function PluginUpdatePatch(props: PluginUpdatePatchProps) {
     }
     tick(100)
     return () => {
-      stopped = true
+      controller.abort()
       if (timer !== undefined) clearTimeout(timer)
     }
-  }, [busy, status])
-
-  if (name === undefined || !installed) return null
+  }, [busy, status, isLoopback, nativeVersions])
 
   if (nativeVersions) {
+    const storedIgnored = rules.filter(entry => entry.id === name)
     if (storedIgnored.length === 0) return null
     const onRestoreStored = (entry: IgnoredPluginUpdate): void => {
       const next = loadIgnoredUpdates().filter(item => !(item.id === entry.id && item.version === entry.version))
       saveIgnoredUpdates(next)
-      setStoredIgnored(next.filter(item => item.id === name))
     }
     return (
       <section className={css.section} data-update-patch data-update-patch-mode="ignored-only">
@@ -176,51 +150,34 @@ export function PluginUpdatePatch(props: PluginUpdatePatchProps) {
   }
 
   const onCheck = (): void => {
-    if (busyRef.current) return
-    busyRef.current = true
-    setBusy('check')
-    setError(undefined)
-    void checkUpdates().then(items => {
-      const update = items.find(item => item.id === name)
-      setFound(update)
-      setIgnored(update !== undefined && isUpdateIgnored(update, loadIgnoredUpdates()))
+    void run('check', signal => {
+      setFound(undefined)
+      setChecked(false)
+      return checkUpdates(signal)
+    }, items => {
+      setFound(items.find(item => item.id === name))
       setChecked(true)
-    }).catch(reason => {
-      setError(t('failed', { reason: messageOf(reason) }))
-    }).finally(() => {
-      busyRef.current = false
-      setBusy(undefined)
     })
   }
 
   const onIgnore = (): void => {
     if (busyRef.current || found === undefined) return
     rememberIgnoredUpdate(loadIgnoredUpdates(), found)
-    setIgnored(true)
   }
 
   const onRestore = (): void => {
     if (busyRef.current || found === undefined) return
     forgetIgnoredUpdate(loadIgnoredUpdates(), found)
-    setIgnored(false)
   }
 
   const onUpdate = (): void => {
-    if (busyRef.current || found === undefined || ignored) return
-    busyRef.current = true
-    setBusy('update')
-    setError(undefined)
-    void update(found.id).then(result => {
+    if (found === undefined || blocked || isUpdateIgnored(found, loadIgnoredUpdates())) return
+    void run('update', signal => update(found.id, signal), result => {
       setFound(undefined)
       setChecked(false)
       setDirty(true)
       // A landed version not yet loaded is a restart fact, not an update failure.
       setRestartRequired(result.restartRequired.length > 0 ? result.plugin.version : undefined)
-    }).catch(reason => {
-      setError(t('failed', { reason: messageOf(reason) }))
-    }).finally(() => {
-      busyRef.current = false
-      setBusy(undefined)
     })
   }
 
@@ -236,7 +193,6 @@ export function PluginUpdatePatch(props: PluginUpdatePatchProps) {
   const requiresDsh = found?.requiresDsh
   const gate = dshGateOf(found)
   const blocked = gate !== 'open'
-  // An unverified requirement must not be described as a host-version shortfall.
 
   return (
     <section className={css.section} data-update-patch aria-busy={busy !== undefined}>
@@ -254,7 +210,9 @@ export function PluginUpdatePatch(props: PluginUpdatePatchProps) {
           <p className={css.ok}>{t('noUpdates')}</p>
         )}
         {found !== undefined && (
-          <span className={css.latest} data-update-latest={found.latest}>{t('latest', { version: found.latest })}</span>
+          <span className={css.latest} data-update-latest={found.latest}>
+            {migrationText(found, t) ?? t('latest', { version: found.latest })}
+          </span>
         )}
         {found !== undefined && (requiresDsh !== undefined || blocked) && (
           <span
@@ -262,11 +220,7 @@ export function PluginUpdatePatch(props: PluginUpdatePatchProps) {
             data-update-compat={blocked ? 'blocked' : 'ok'}
             data-update-compat-reason={blocked ? gate : undefined}
           >
-            {requiresDsh !== undefined
-              ? t(gate === 'open' ? 'updateRequiresDsh' : gate === 'unverified' ? 'updateUnverifiedDsh' : 'updateBlockedDsh', {
-                min: displayMinimumVersion(requiresDsh),
-              })
-              : t('updateUnverifiedDshUnknownRange')}
+            {compatibilityText(found, gate, t)}
           </span>
         )}
         {found !== undefined && !ignored && (
@@ -311,7 +265,7 @@ export function PluginUpdatePatch(props: PluginUpdatePatchProps) {
       )}
 
       {error !== undefined && (
-        <p className={css.error} role="alert" data-update-error>{error}</p>
+        <p className={css.error} role="alert" data-update-error>{t('failed', { reason: error })}</p>
       )}
 
       {restartRequired !== undefined ? (

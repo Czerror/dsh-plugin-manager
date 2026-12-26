@@ -73,6 +73,10 @@ describe('toolbar placement', () => {
       expect(toolbar?.querySelector('[data-update-restart]')?.textContent).toBe(en.restartNow)
       toolbar?.querySelector<HTMLButtonElement>('[data-update-check]')?.click()
       await vi.waitFor(() => { expect(actions.querySelector('[data-update-panel]')?.textContent).toContain(en.noUpdates) })
+      expect(toolbar?.querySelector('[data-update-check]')?.nextElementSibling?.matches('[data-update-restart]')).toBe(true)
+      toolbar?.querySelector<HTMLButtonElement>('[data-update-panel] button')?.click()
+      await vi.waitFor(() => { expect(toolbar?.children).toHaveLength(2) })
+      expect(toolbar?.querySelector('[data-update-summary]')).toBeNull()
 
       actions.prepend(document.createElement('span'))
       await vi.waitFor(() => { expect(actions.firstElementChild?.contains(toolbar)).toBe(true) })
@@ -102,6 +106,31 @@ describe('toolbar placement', () => {
     } finally {
       first()
       second()
+    }
+  })
+
+  it('hands a visible toolbar to the next live context without automatic update checks', async () => {
+    const { page } = pluginPage()
+    const off = vi.spyOn(window, 'removeEventListener')
+    const checkUpdates = vi.fn(async () => [])
+    const props = vi.fn(() => ({ ...options().props(), checkUpdates, t: () => 'Second' }))
+    const first = mountPluginListToolbar(options())
+    const second = mountPluginListToolbar({ props })
+    try {
+      await mountedToolbar()
+      expect(props).not.toHaveBeenCalled()
+      first()
+      await vi.waitFor(() => { expect(document.querySelector('[data-update-check]')?.textContent).toBe('Second') })
+      expect(checkUpdates).not.toHaveBeenCalled()
+      document.querySelector<HTMLButtonElement>('[data-update-check]')?.click()
+      await vi.waitFor(() => { expect(document.querySelector('[data-update-panel]')).not.toBeNull() })
+      page.remove()
+      await vi.waitFor(() => { expect(off).toHaveBeenCalledWith('keydown', expect.any(Function)) })
+      expect(checkUpdates).toHaveBeenCalledTimes(1)
+    } finally {
+      first()
+      second()
+      off.mockRestore()
     }
   })
 

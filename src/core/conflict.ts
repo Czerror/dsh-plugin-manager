@@ -1,9 +1,5 @@
+import type { LayerChange } from './patch-diff.ts'
 
-import type { LayerState } from './patch-diff.ts'
-
-export interface ControlChange {
-  id: string
+export interface ControlChange extends LayerChange {
   name: string
-  from: LayerState
-  to: LayerState
 }

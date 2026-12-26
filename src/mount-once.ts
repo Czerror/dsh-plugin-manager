@@ -47,59 +47,59 @@ export function mountOnce<T extends (...args: any[]) => unknown>(packageName: st
   const mount = (...args: unknown[]): unknown => {
     const mounted = mountedSet()
     const ctx = args[0] as MountContext | undefined
-    if (mounted.has(packageName)) {
-      // The holder may be an outgoing reload entry; queue so the incoming fiber can take over after disposal.
-      const waiters = mountWaiters()
-      const queue = waiters.get(packageName) ?? []
-      let alive = true
-      const pending: PendingMount = {
-        run: () => {
-          if (alive) mount(...args)
-        },
-      }
-      // A disposed waiting fiber must never replay into its dead context.
-      queue.push(pending)
-      waiters.set(packageName, queue)
-      ctx?.effect?.(() => () => {
-        alive = false
-        const index = queue.indexOf(pending)
-        if (index >= 0) queue.splice(index, 1)
-      })
-      if (!alive) {
-        const index = queue.indexOf(pending)
-        if (index >= 0) queue.splice(index, 1)
-      }
-      return
-    }
-    mounted.add(packageName)
+    const waiters = mountWaiters()
+    let holder = false
     let released = false
     const release = (): void => {
       if (released) return
       released = true
-      mounted.delete(packageName)
-      const waiters = mountWaiters()
       const queue = waiters.get(packageName)
-      if (queue === undefined) return
+      if (!holder) {
+        // A disposed waiting fiber must never replay into its dead context.
+        if (!queue) return
+        const index = queue.indexOf(pending)
+        if (index >= 0) queue.splice(index, 1)
+        if (!queue.length) waiters.delete(packageName)
+        return
+      }
+      mounted.delete(packageName)
+      if (!queue) return
       waiters.delete(packageName)
       // Defer handover one microtask so the outgoing mount tears down before the next registers.
-      for (const waiter of queue.splice(0)) {
-        queueMicrotask(() => {
+      queueMicrotask(() => {
+        for (const waiter of queue) {
           try {
             waiter.run()
-          } catch {
+          } catch (error) {
             // Failed deferred mount already called release(); isolate so remaining waiters still run.
+            console.error('[plugin-manager] deferred mount failed', error)
           }
-        })
-      }
+        }
+      })
+    }
+    const pending = {
+      run(): unknown {
+        if (released) return
+        if (mounted.has(packageName)) {
+          // The holder may be an outgoing reload entry; queue so the incoming fiber can take over after disposal.
+          const queue = waiters.get(packageName) ?? []
+          queue.push(pending)
+          waiters.set(packageName, queue)
+          return
+        }
+        holder = true
+        mounted.add(packageName)
+        try {
+          return fn(...args)
+        } catch (error) {
+          release()
+          throw error
+        }
+      },
     }
     // ctx.effect uses the callback's return value as the fiber disposer.
-    try {
-      ctx?.effect?.(() => release)
-      return fn(...args)
-    } catch (error) {
-      release()
-      throw error
-    }
+    ctx?.effect?.(() => release)
+    return pending.run()
   }
   return mount as T
 }

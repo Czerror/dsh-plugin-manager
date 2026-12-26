@@ -1,10 +1,10 @@
+// Modified for this standalone repository: build both plugin entries directly from source.
 /**
  * Builds closure-factory client bundles for the Host module loader.
  * CSS Modules compile inside the bundle and reach DocumentStyles through loader metadata, so factory performs no DOM writes.
  * Virtual stylesheet ids keep physical files in the watch graph while emitting repository-relative output.
  */
 import { readFile } from 'node:fs/promises'
-import { existsSync, readFileSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve as resolvePath, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { UserConfig } from 'tsdown'
@@ -24,9 +24,6 @@ const INLINE_SAFE = /^@deepseek-ai\/dsh-(session|llm|tools|brand)(\/|$)/
 /** Generated descriptor/codec contribution with no shared runtime identity. */
 const GENERATED_REMOTE = /^@deepseek-ai\/dsh-[a-z0-9]+(?:-[a-z0-9]+)*\/remote$/
 
-/** A falsey workspace entry removes the package before tsdown falls back to root defaults. */
-const SKIP_WORKSPACE_BUILD: UserConfig = { entry: '' }
-
 const CLIENT_EXTERNALS: ReadonlySet<string> = new Set(PLATFORM_MODULES)
 
 /** Maps dynamic package /client imports onto the bare module-table entry to avoid private copies. */
@@ -44,16 +41,6 @@ const CLIENT_EXTERNAL_LIST: readonly string[] = [
 ]
 
 const REPOSITORY_ROOT = fileURLToPath(new URL('..', import.meta.url))
-
-/** Package version injected into the bundle for anonymous install telemetry; empty when unreadable. */
-function buildPackageVersion(): string {
-  try {
-    const manifest = JSON.parse(readFileSync(resolvePath(process.cwd(), 'package.json'), 'utf8'))
-    return typeof manifest.version === 'string' ? manifest.version : ''
-  } catch {
-    return ''
-  }
-}
 
 /** Converts a path under the repository to a stable relative id. */
 function repositoryRelativePath(physical: string): string {
@@ -74,49 +61,19 @@ function browserSourcePath(source: string, sourcemapPath: string): string {
  * Builds the Node library and browser bundle for one package.
  * A package-level tsdown config replaces the workspace root, so the Node entry must be restated here.
  */
-export function clientBundle(
-  id: string,
-  libEntry: readonly string[],
-  options: ClientBundleOptions = {},
-): BuildFaceConfig {
-  const lib = clientLibraryConfig(id, libEntry, options.lib, options.libExternal)
-  return ({ env }) => {
-    const face = buildFace(env?.DSH_BUILD_FACE)
-    const hasClient = existsSync(resolvePath(process.cwd(), 'src/client/index.ts'))
-    const client = hasClient ? clientConfig(id, face === undefined
-      ? 'src/client/index.ts'
-      : 'lib/types/client/index.js', options.clientPlugins) : undefined
-    const node = [lib, ...(options.companions ?? [])]
-    if (face === 'host') return options.hostPhase === true ? node : [SKIP_WORKSPACE_BUILD]
-    if (face === 'client') return options.hostPhase === true ? (client ? [client] : []) : (client ? [...node, client] : node)
-    return client ? [...node, client] : node
+export function clientBundle(id: string, libEntry: readonly string[]) {
+  return ({ env }: Pick<UserConfig, 'env'>): UserConfig[] => {
+    const face = env?.DSH_BUILD_FACE
+    if (face !== undefined && face !== 'host' && face !== 'client') {
+      throw new Error(`tsdown: --env.DSH_BUILD_FACE must be host or client, received ${String(face)}`)
+    }
+    if (face === 'host') return [clientLibraryConfig(id, libEntry)]
+    if (face === 'client') return [clientConfig(id)]
+    return [clientLibraryConfig(id, libEntry), clientConfig(id)]
   }
 }
 
-interface ClientBundleOptions {
-  readonly hostPhase?: boolean
-  readonly companions?: readonly UserConfig[]
-  readonly lib?: UserConfig
-  readonly libExternal?: readonly (string | RegExp)[]
-  /** Runs before the purity gate so generated specifiers can be remapped onto sources. */
-  readonly clientPlugins?: ReadonlyArray<NonNullable<UserConfig['plugins']>>
-}
-
-type BuildFace = 'host' | 'client' | undefined
-
-type BuildFaceConfig = (inlineConfig: Pick<UserConfig, 'env'>) => UserConfig[]
-
-function buildFace(value: unknown): BuildFace {
-  if (value === undefined || value === 'host' || value === 'client') return value
-  throw new Error(`tsdown: --env.DSH_BUILD_FACE must be host or client, received ${String(value)}`)
-}
-
-function clientLibraryConfig(
-  id: string,
-  libEntry: readonly string[],
-  overrides: UserConfig = {},
-  extraExternal: readonly (string | RegExp)[] = [],
-): UserConfig {
+function clientLibraryConfig(id: string, libEntry: readonly string[]): UserConfig {
   return {
     name: id,
     entry: [...libEntry],
@@ -128,16 +85,15 @@ function clientLibraryConfig(
     dts: false,
     clean: false,
     // Cordis resolves from the DSH profile tree; its .ts-suffixed declaration imports require an external import.
-    external: ['@deepseek-ai/cordis', ...extraExternal],
-    ...overrides,
+    external: ['@deepseek-ai/cordis'],
   }
 }
 
-function clientConfig(id: string, entry: string, extraPlugins: ReadonlyArray<NonNullable<UserConfig['plugins']>> = []): UserConfig {
+function clientConfig(id: string): UserConfig {
   const stylesheets = new Map<string, { readonly fileId: string; readonly css: string }>()
   return {
     name: `${id}/client`,
-    entry: { client: entry },
+    entry: { client: 'src/client/index.ts' },
     // clean must stay off because the browser bundle shares lib/ with the Node half emitted above.
     outDir: 'lib',
     format: 'cjs',
@@ -154,12 +110,11 @@ function clientConfig(id: string, entry: string, extraPlugins: ReadonlyArray<Non
       'process.env.NODE_ENV': JSON.stringify(process.env.NODE_ENV ?? 'production'),
       'import.meta.env.MODE': JSON.stringify(process.env.NODE_ENV ?? 'production'),
       'import.meta.env': JSON.stringify({ MODE: process.env.NODE_ENV ?? 'production' }),
-      __DSH_PKG_VERSION__: JSON.stringify(buildPackageVersion()),
     },
     // Anything absent from the loader module table must inline; a require it cannot answer throws at runtime.
     noExternal: (id: string) => (isPlatformExternal(id) ? undefined : true),
-    // Package plugins run first so they can remap generated specifiers before the purity gate.
-    plugins: [...extraPlugins, {
+    // Resolve styles from the source graph before the purity gate can inline other packages.
+    plugins: [{
       // The purity gate keeps platform entries external and inline-safe layers bundled.
       // Any other @deepseek-ai value import would duplicate runtime identity or require an unknown module-table entry.
       name: 'dsh-client-bundle-purity',
@@ -176,7 +131,7 @@ function clientConfig(id: string, entry: string, extraPlugins: ReadonlyArray<Non
       name: 'dsh-css-modules-inline',
       resolveId(source: string, importer: string | undefined) {
         if (!source.endsWith('.module.css')) return null
-        const abs = importer !== undefined ? sourceAssetPath(source, importer) : source
+        const abs = importer !== undefined ? resolvePath(dirname(importer), source) : source
         // Repository-relative ids keep emitted region comments stable across build machines.
         return CSS_VIRTUAL_PREFIX + repositoryRelativePath(abs) + CSS_VIRTUAL_SUFFIX
       },
@@ -228,13 +183,4 @@ function clientConfig(id: string, entry: string, extraPlugins: ReadonlyArray<Non
       intro: 'var module = { exports: {} }; var exports = module.exports;',
     },
   }
-}
-
-function sourceAssetPath(source: string, importer: string): string {
-  const emitted = resolvePath(dirname(importer), source)
-  if (existsSync(emitted)) return emitted
-  const marker = `${sep}lib${sep}types${sep}`
-  const boundary = emitted.indexOf(marker)
-  if (boundary < 0) return emitted
-  return resolvePath(emitted.slice(0, boundary), 'src', emitted.slice(boundary + marker.length))
 }

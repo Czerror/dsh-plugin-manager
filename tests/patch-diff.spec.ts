@@ -7,6 +7,19 @@ const snap = (rows: Record<string, boolean>, bundles: string[] = []): LayerSnaps
 })
 
 describe('diffLayer', () => {
+  it('indexes bundles without rescanning them and sorts unique changes with row overrides', () => {
+    const bundles = ['z', 'z', 'key', 'c', 'b', 'a']
+    let reads = 0
+    Object.defineProperty(bundles, 0, { get() { reads += 1; return 'z' } })
+
+    expect(diffLayer(snap({ key: false }, bundles), snap({}, ['key', 'c', 'b']))).toEqual([
+      { id: 'a', from: 'enabled', to: 'uninstalled' },
+      { id: 'key', from: 'disabled', to: 'enabled' },
+      { id: 'z', from: 'enabled', to: 'uninstalled' },
+    ])
+    expect(reads).toBeLessThanOrEqual(2)
+  })
+
   it('reports row flips and skips unchanged entries', () => {
     const before = snap({ a: true, b: true, keep: false })
     const after = snap({ a: false, b: true, keep: false })

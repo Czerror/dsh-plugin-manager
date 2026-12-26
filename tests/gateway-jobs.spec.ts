@@ -15,6 +15,8 @@ import {
 import { CURRENT_AGGREGATE, LEGACY_AGGREGATE } from '../src/host/legacy-migration.ts'
 import type { ProfileFacts } from '../src/host/profile.ts'
 import { makeGatewayRoutes } from '../src/host/routes.ts'
+import { snapshotGateway } from '../src/host/state.ts'
+import { planUpdates } from '../src/host/update-planner.ts'
 
 interface FakeChild {
   stdout: { on: (event: string, handler: (chunk: Buffer) => void) => void }
@@ -323,6 +325,20 @@ describe('CliGateway legacy aggregate migration', () => {
 })
 
 describe('CliGateway legacy aggregate migration rollback', () => {
+  it('does not reinstall legacy alongside a migration target that rollback did not remove', async () => {
+    const { facts, dir } = makeProfile({ [LEGACY_AGGREGATE]: {} })
+    tempDirs.push(dir)
+    const calls: string[][] = []
+    const gateway = gatewayFor(facts, args => {
+      if (args[3] === 'remove' && args[4] === LEGACY_AGGREGATE) removePackage(facts.profileDir, LEGACY_AGGREGATE)
+      if (args[3] === 'add') installPackage(facts.profileDir, CURRENT_AGGREGATE, { version: '2.0.0' })
+      return { code: isDumpConfig(args) ? 1 : 0 }
+    }, calls)
+    const { jobId } = gateway.migrate(LEGACY_AGGREGATE, CURRENT_AGGREGATE, '2.0.0', `${CURRENT_AGGREGATE}@2.0.0`)
+    expect((await settle(gateway, jobId)).error).toContain('回滚未完成')
+    expect(calls.filter(args => args[3] === 'add')).toHaveLength(1)
+  })
+
   it('operator: is told the rollback did not finish when taking the new aggregate back out fails', async () => {
     // Given a migration whose boot preflight fails after it installed the new
     const legacy = LEGACY_AGGREGATE
@@ -359,7 +375,139 @@ describe('CliGateway legacy aggregate migration rollback', () => {
   })
 })
 
+describe('CLI bundle patch validation', () => {
+  const invalid = '- insert: [broken'
+
+  it.each([false, true])('rolls back only the newly installed broken bundle (ignored builds: %s)', async ignored => {
+    const { facts, dir } = makeProfile({ keep: {} })
+    tempDirs.push(dir)
+    const calls: string[][] = []
+    const gateway = gatewayFor(facts, args => {
+      if (args[3] === 'add') {
+        installPackage(facts.profileDir, 'broken', { bundle: true, patch: invalid })
+        if (ignored) return ignoredBuildsExit()
+      }
+      if (args[3] === 'remove') removePackage(facts.profileDir, args[4])
+      return { code: 0 }
+    }, calls)
+    const job = await settle(gateway, gateway.install('broken@1.0.0').jobId)
+    expect(job.phase).toBe('error')
+    expect(job.error).toContain('已自动回滚 broken')
+    expect(calls.filter(args => args[3] === 'remove').map(args => args[4])).toEqual(['broken'])
+    expect(readManifest(facts.profileDir).dependencies).toEqual({ keep: '1.0.0' })
+  })
+
+  it('does not remove an unrelated dependency that appeared during a registry add', async () => {
+    const { facts, dir } = makeProfile({ existing: {} })
+    tempDirs.push(dir)
+    const calls: string[][] = []
+    const gateway = gatewayFor(facts, args => {
+      if (args[3] === 'add') installPackage(facts.profileDir, 'unrelated', { patch: invalid })
+      return { code: 0 }
+    }, calls)
+    expect((await settle(gateway, gateway.install('@scope/expected@1.0.0').jobId)).phase).toBe('error')
+    expect(calls.some(args => args[3] === 'remove')).toBe(false)
+  })
+
+  it('does not blame a healthy new package for an unreadable existing bundle', async () => {
+    const { facts, dir } = makeProfile({ existing: { patch: invalid } })
+    tempDirs.push(dir)
+    const calls: string[][] = []
+    const gateway = gatewayFor(facts, args => {
+      if (args[3] === 'add') installPackage(facts.profileDir, 'healthy', {})
+      return { code: 0 }
+    }, calls)
+    const job = await settle(gateway, gateway.install('healthy').jobId)
+    expect(job.phase).toBe('error')
+    expect(calls.some(args => args[3] === 'remove')).toBe(false)
+    expect(readManifest(facts.profileDir).dependencies.existing).toBe('1.0.0')
+  })
+
+  it('keeps checking for proven duplicate ids after an unreadable existing bundle', async () => {
+    const { facts, dir } = makeProfile({ corrupt: { patch: invalid }, owner: { patch: '- insert: [{ id: shared, name: owner }]' } })
+    tempDirs.push(dir)
+    const calls: string[][] = []
+    const gateway = gatewayFor(facts, args => {
+      if (args[3] === 'add') installPackage(facts.profileDir, 'new', { patch: '- insert: [{ id: shared, name: new }]' })
+      if (args[3] === 'remove') removePackage(facts.profileDir, args[4])
+      return { code: 0 }
+    }, calls)
+    const job = await settle(gateway, gateway.install('new').jobId)
+    expect(job.error).toContain('shared')
+    expect(calls.filter(args => args[3] === 'remove').map(args => args[4])).toEqual(['new'])
+    expect(readManifest(facts.profileDir).dependencies).toEqual({ corrupt: '1.0.0', owner: '1.0.0' })
+  })
+
+  it('reports a partial rollback when the profile backup prevents both reorders', async () => {
+    const { facts, dir } = makeProfile({ [LEGACY_AGGREGATE]: {}, keep: {} })
+    tempDirs.push(dir)
+    mkdirSync(`${facts.packageJsonPath}.bak-plugin-manager`)
+    const gateway = gatewayFor(facts, args => {
+      if (args[3] === 'remove') removePackage(facts.profileDir, args[4])
+      if (args[3] === 'add') {
+        const name = args[4].startsWith(CURRENT_AGGREGATE) ? CURRENT_AGGREGATE : LEGACY_AGGREGATE
+        installPackage(facts.profileDir, name, { version: '2.0.0' })
+      }
+      return { code: 0 }
+    }, [])
+    const { jobId } = gateway.migrate(LEGACY_AGGREGATE, CURRENT_AGGREGATE, '2.0.0', `${CURRENT_AGGREGATE}@2.0.0`)
+    const job = await settle(gateway, jobId)
+    expect(job.phase).toBe('error')
+    expect(readManifest(facts.profileDir).dsh.profile.bundles).toEqual(['keep', LEGACY_AGGREGATE])
+    expect(job.error).toContain('旧包已装回')
+    expect(job.error).toContain('顺序')
+    expect(job.error).not.toContain('已回滚到旧包')
+  })
+
+  it('keeps a malformed replacement installed and allows an explicit repair retry', async () => {
+    const { facts, dir } = makeProfile({ existing: {} })
+    tempDirs.push(dir)
+    const calls: string[][] = []
+    let patch = invalid
+    const gateway = gatewayFor(facts, args => {
+      if (args[3] === 'add') writePackageFiles(facts.profileDir, 'existing', { version: '2.0.0', patch })
+      return { code: 0 }
+    }, calls)
+    expect((await settle(gateway, gateway.update('existing', '2.0.0').jobId)).phase).toBe('error')
+    expect(gateway.lastUpdateFailed('existing', '2.0.0')).toBe(true)
+    patch = '[]'
+    const retry = gateway.update('existing', '2.0.0', { version: '2.0.0', spec: '1.0.0' })
+    expect((await settle(gateway, retry.jobId)).phase).toBe('done')
+    expect(calls.some(args => args[3] === 'remove')).toBe(false)
+  })
+
+  it('restores the legacy bundle when the replacement patch cannot be read after a green preflight', async () => {
+    const { facts, dir } = makeProfile({ [LEGACY_AGGREGATE]: {}, keep: {} })
+    tempDirs.push(dir)
+    const gateway = gatewayFor(facts, args => {
+      if (args[3] === 'remove') removePackage(facts.profileDir, args[4])
+      if (args[3] === 'add' && args[4].startsWith(CURRENT_AGGREGATE)) {
+        installPackage(facts.profileDir, CURRENT_AGGREGATE, { version: '2.0.0', patch: invalid })
+      }
+      if (args[3] === 'add' && args[4].startsWith(LEGACY_AGGREGATE)) installPackage(facts.profileDir, LEGACY_AGGREGATE, {})
+      return { code: 0 }
+    }, [])
+    const { jobId } = gateway.migrate(LEGACY_AGGREGATE, CURRENT_AGGREGATE, '2.0.0', `${CURRENT_AGGREGATE}@2.0.0`)
+    const job = await settle(gateway, jobId)
+    expect(job.phase).toBe('error')
+    expect(readManifest(facts.profileDir).dsh.profile.bundles).toEqual([LEGACY_AGGREGATE, 'keep'])
+    expect(readManifest(facts.profileDir).dependencies).not.toHaveProperty([CURRENT_AGGREGATE])
+  })
+})
+
 describe('CliGateway duplicate entry id rollback (B5)', () => {
+  it('does not report rollback when a successful remove left the conflicting package installed', async () => {
+    const { facts, dir } = makeProfile({ owner: { patch: '- insert: [{ id: shared, name: owner }]' } })
+    tempDirs.push(dir)
+    const gateway = gatewayFor(facts, args => {
+      if (args[3] === 'add') installPackage(facts.profileDir, 'duplicate', { patch: '- insert: [{ id: shared, name: duplicate }]' })
+      return { code: 0 }
+    }, [])
+    const job = await settle(gateway, gateway.install('duplicate').jobId)
+    expect(job.error).toContain('自动回滚失败')
+    expect(job.conflicts?.some(change => change.id === 'duplicate' && change.to === 'uninstalled')).toBe(false)
+  })
+
   it('rolls the new package back and never writes a shared-id disabled row', async () => {
     const { facts, dir } = makeProfile({
       'dsh-memoir': { patch: '- insert:\n    - id: memoir\n      name: dsh-memoir\n' },
@@ -431,6 +579,136 @@ describe('CliGateway unresolvable insert rollback (B6)', () => {
 })
 
 describe('CliGateway mutation queue (B7)', () => {
+  it('does not start queued writes or automatic repair during a pending restart', async () => {
+    const { facts, dir } = makeProfile({ a: {} })
+    tempDirs.push(dir)
+    const calls: string[][] = []
+    const gateway = gatewayFor(facts, () => ({ code: 0 }), calls)
+    gateway.setRestartPending(true)
+    await expect(gateway.withMutationLock(async () => 'write')).rejects.toThrow(/restart/)
+    expect(await gateway.repairProfileRowNames()).toEqual([])
+    expect((await settle(gateway, gateway.remove('a').jobId)).phase).toBe('error')
+    expect(calls).toEqual([])
+    gateway.setRestartPending(false)
+    expect(await gateway.withMutationLock(async () => 'resumed')).toBe('resumed')
+  })
+
+  it('refuses to use the CLI to migrate an application-owned profile', async () => {
+    const { facts, dir } = makeProfile({ [LEGACY_AGGREGATE]: {} })
+    tempDirs.push(dir)
+    const calls: string[][] = []
+    const gateway = new CliGateway({ ...facts, desktop: true }, {}, {
+      findBinary: () => '/fake/dsh',
+      spawnImpl: fakeSpawn(() => ({ code: 0 }), calls) as never,
+      nativeManager: () => ({ installBundle: async () => {}, removeBundle: async () => {} }),
+    })
+    const { jobId } = gateway.migrate(LEGACY_AGGREGATE, CURRENT_AGGREGATE, '2.0.0', `${CURRENT_AGGREGATE}@2.0.0`)
+    expect((await settle(gateway, jobId)).phase).toBe('error')
+    expect(calls).toEqual([])
+  })
+
+  it.each(['cli', 'native'])('does not credit %s removal for another dependency or a broken manifest', async writer => {
+    for (const broken of [false, true]) {
+      const { facts, dir } = makeProfile({ wanted: {}, other: {} })
+      tempDirs.push(dir)
+      const remove = () => {
+        if (broken) writeFileSync(facts.packageJsonPath, '{')
+        else removePackage(facts.profileDir, 'other')
+      }
+      const gateway = new CliGateway({ ...facts, desktop: writer === 'native' }, {}, {
+        findBinary: () => '/fake/dsh',
+        spawnImpl: fakeSpawn(() => { remove(); return { code: 0 } }, []) as never,
+        nativeManager: () => ({ installBundle: async () => {}, removeBundle: async () => remove() }),
+      })
+      const job = await settle(gateway, gateway.remove('wanted').jobId)
+      expect(job.phase).toBe('error')
+      expect(job.plugin).toBeUndefined()
+    }
+  })
+
+  it('does not start a writer when the before manifest is unreadable', async () => {
+    const { facts, dir } = makeProfile({})
+    tempDirs.push(dir)
+    writeFileSync(facts.packageJsonPath, '{')
+    const calls: string[][] = []
+    const gateway = gatewayFor(facts, () => ({ code: 0 }), calls)
+    expect((await settle(gateway, gateway.install('new').jobId)).phase).toBe('error')
+    expect(calls).toEqual([])
+  })
+
+  it('does not tolerate a killed CLI even when the log mentions ignored builds', async () => {
+    const { facts, dir } = makeProfile({ wanted: {} })
+    tempDirs.push(dir)
+    const gateway = gatewayFor(facts, () => {
+      removePackage(facts.profileDir, 'wanted')
+      return { code: -1, output: IGNORED_BUILDS_OUTPUT }
+    }, [])
+    expect((await settle(gateway, gateway.remove('wanted').jobId)).phase).toBe('error')
+  })
+
+  it('settles lookup exceptions inside each job and batch row without poisoning the queue', async () => {
+    const { facts, dir } = makeProfile({ a: {}, b: {} })
+    tempDirs.push(dir)
+    const gateway = new CliGateway({ ...facts, desktop: true }, {}, {
+      findBinary: () => null,
+      nativeManager: () => { throw new Error('lookup failed') },
+    })
+    const single = gateway.update('a', '2.0.0')
+    const batch = gateway.updateAll([{ kind: 'apply', id: 'b', version: '2.0.0' }])
+    await gateway.withMutationLock(async () => {})
+    expect(gateway.status(single.jobId)).toMatchObject({ phase: 'error', error: expect.stringContaining('lookup failed') })
+    expect(gateway.status(batch.jobId)).toMatchObject({ phase: 'done', results: [{ phase: 'error', error: expect.stringContaining('lookup failed') }] })
+    for (const request of [gateway.install('c'), gateway.remove('a')]) {
+      expect((await settle(gateway, request.jobId)).error).toContain('lookup failed')
+    }
+    expect(gateway.isBusy()).toBe(false)
+  })
+
+  it('rejects queued updates after removal, a source switch or a version change', async () => {
+    const { facts, dir } = makeProfile({ gone: {}, linked: {}, newer: {}, valid: {} })
+    tempDirs.push(dir)
+    const calls: string[][] = []
+    const gateway = gatewayFor(facts, args => {
+      if (args[4] === 'valid@2.0.0') writePackageFiles(facts.profileDir, 'valid', { version: '2.0.0' })
+      return { code: 0 }
+    }, calls)
+    const expected = { version: '1.0.0', spec: '1.0.0' }
+    const change = gateway.withMutationLock(async () => {
+      writePackageJson(facts.profileDir, { linked: 'link:../local', newer: '1.0.0', valid: '1.0.0' }, [])
+      writePackageFiles(facts.profileDir, 'newer', { version: '2.0.0' })
+    })
+    const single = gateway.update('gone', '2.0.0', expected)
+    const batch = gateway.updateAll(['linked', 'newer', 'valid'].map(id => ({ kind: 'apply', id, version: '2.0.0', expected })))
+    await change
+    expect((await settle(gateway, single.jobId)).phase).toBe('error')
+    expect((await settle(gateway, batch.jobId)).results?.map(row => row.phase)).toEqual(['error', 'error', 'done'])
+    expect(calls.filter(args => args[3] === 'add').map(args => args[4])).toEqual(['valid@2.0.0'])
+    expect(gateway.lastUpdateFailed('newer', '2.0.0')).toBe(false)
+  })
+
+  it.each(['link:../checkout', 'npm:other@1.0.0', '1.0.0'])('does not overwrite an existing migration target from %s when its source or version must be preserved', async spec => {
+    const { facts, dir } = makeProfile({ [LEGACY_AGGREGATE]: {}, [CURRENT_AGGREGATE]: { version: '3.0.0' } })
+    tempDirs.push(dir)
+    writePackageJson(facts.profileDir, { [LEGACY_AGGREGATE]: '1.0.0', [CURRENT_AGGREGATE]: spec }, [LEGACY_AGGREGATE, CURRENT_AGGREGATE])
+    const calls: string[][] = []
+    const gateway = gatewayFor(facts, () => ({ code: 0 }), calls)
+    const version = spec === '1.0.0' ? '2.0.0' : '4.0.0'
+    const { jobId } = gateway.migrate(LEGACY_AGGREGATE, CURRENT_AGGREGATE, version, `${CURRENT_AGGREGATE}@${version}`)
+    expect((await settle(gateway, jobId)).phase).toBe('error')
+    expect(calls).toEqual([])
+  })
+
+  it('refuses a changed migration target before removing the source', async () => {
+    const { facts, dir } = makeProfile({ [LEGACY_AGGREGATE]: {}, [CURRENT_AGGREGATE]: { version: '3.0.0' } })
+    tempDirs.push(dir)
+    const calls: string[][] = []
+    const gateway = gatewayFor(facts, () => ({ code: 0 }), calls)
+    const expected = { version: '1.0.0', spec: '1.0.0' }
+    const { jobId } = gateway.migrate(LEGACY_AGGREGATE, CURRENT_AGGREGATE, '2.0.0', `${CURRENT_AGGREGATE}@2.0.0`, expected)
+    expect((await settle(gateway, jobId)).phase).toBe('error')
+    expect(calls).toEqual([])
+  })
+
   it('uses the same queue for direct profile writes and CLI jobs', async () => {
     const { facts, dir } = makeProfile({})
     tempDirs.push(dir)
@@ -444,13 +722,16 @@ describe('CliGateway mutation queue (B7)', () => {
     const direct = gateway.withMutationLock(async () => {
       await blocker
     })
+    expect(gateway.isBusy()).toBe(true)
     const { jobId } = gateway.install('queued-after-toggle')
     await Promise.resolve()
     expect(calls).toEqual([])
     release()
     await direct
+    expect(gateway.isBusy()).toBe(true)
     const job = await settle(gateway, jobId)
     expect(job.phase).toBe('done')
+    expect(gateway.isBusy()).toBe(false)
     expect(calls.filter(args => args[3] === 'add').map(args => args[4])).toEqual(['queued-after-toggle'])
   })
 
@@ -1112,8 +1393,8 @@ describe('CliGateway non-zero exit the profile overrules (pnpm build-script gate
     const calls: string[][] = []
     const gateway = gatewayFor(facts, (args) => {
       if (args[0] !== 'plugin') return { code: 0 }
-      if (args[3] === 'remove' && args[4] === legacy) {
-        removePackage(facts.profileDir, legacy)
+      if (args[3] === 'remove' && (args[4] === legacy || args[4] === AGGREGATE)) {
+        removePackage(facts.profileDir, args[4])
         return { code: 0 }
       }
       if (args[3] === 'add' && args[4] === `${AGGREGATE}@0.3.3`) {
@@ -1138,6 +1419,7 @@ describe('CliGateway non-zero exit the profile overrules (pnpm build-script gate
     expect(job.error).toContain('[ERR_PNPM_IGNORED_BUILDS]')
     const manifest = readManifest(facts.profileDir)
     expect(manifest.dependencies).toHaveProperty([legacy])
+    expect(manifest.dependencies).not.toHaveProperty([AGGREGATE])
     expect(manifest.dsh.profile.bundles).toContain(legacy)
     expect(calls.filter(isDumpConfig)).toHaveLength(0)
   })
@@ -1394,6 +1676,15 @@ describe('CliGateway operations on an application-owned profile', () => {
     expect(attempts).toBe(2)
     expect(job.phase).toBe('done')
     expect(job.plugin).toMatchObject({ id: 'dsh-memoir', version: '1.1.0' })
+  })
+
+  it('never enables a previously unselected bundle after an update refusal', async () => {
+    const { facts, dir } = makeProfile({ unselected: {} }, { bundles: [] })
+    tempDirs.push(dir)
+    const calls: string[][] = []
+    const gateway = updateGatewayFor(facts, () => ({ step: 'check', result: pnpmRefusal }), calls)
+    expect((await settle(gateway, gateway.update('unselected', '1.1.0').jobId)).phase).toBe('error')
+    expect(calls.map(call => call[0])).toEqual(['update'])
   })
 
   it('operator: is told to restart, and keeps the plugin selected, when the rows really are still loaded', async () => {
@@ -1666,6 +1957,25 @@ describe('CliGateway operations on an application-owned profile', () => {
   })
 })
 describe('CliGateway finished-job retention', () => {
+  it('keeps nested plugin and conflict data private to each status snapshot', async () => {
+    const patch = '- insert: [{ id: a, name: pkg }, { id: b, name: pkg }]'
+    const { facts, dir } = makeProfile({ pkg: { patch } })
+    tempDirs.push(dir)
+    const gateway = gatewayFor(facts, () => {
+      removePackage(facts.profileDir, 'pkg')
+      return { code: 0 }
+    }, [])
+    const { jobId } = gateway.remove('pkg')
+    const snapshot = await settle(gateway, jobId)
+    snapshot.plugin!.source.spec = 'changed'
+    snapshot.plugin!.children![0].enabled = false
+    snapshot.conflicts![0].name = 'changed'
+    const fresh = gateway.status(jobId)
+    expect(fresh?.plugin?.source.spec).toBe('1.0.0')
+    expect(fresh?.plugin?.children?.[0].enabled).toBe(true)
+    expect(fresh?.conflicts?.[0].name).toBe('pkg')
+  })
+
   async function fillRing(gateway: CliGateway, count: number): Promise<void> {
     for (let index = 0; index < count; index += 1) {
       const { jobId } = gateway.install('dsh-retention')
@@ -1812,6 +2122,39 @@ describe('CliGateway orphan row-override pruning', () => {
       return { code: 0 }
     }, calls)
   }
+
+  it('does not prune when a truncated dump ends in valid YAML', async () => {
+    const { facts, dir } = makeProfile({ 'dsh-memoir': {} })
+    tempDirs.push(dir)
+    writeFileSync(facts.patchPath, USER_LAYER)
+    const output = '- id: web-ui-model-capabilities\n' + ' '.repeat(520_000) + '\n' + COMPOSED_DUMP
+    const gateway = updateGateway(facts, () => ({ code: 0, output }))
+    expect((await settle(gateway, gateway.update('dsh-memoir', '1.1.0').jobId)).phase).toBe('done')
+    expect(readFileSync(facts.patchPath, 'utf8')).toBe(USER_LAYER)
+    expect(existsSync(`${facts.patchPath}.bak-plugin-manager`)).toBe(false)
+  })
+
+  it('reports only explicit user switches, including insert rows, over bundle defaults', async () => {
+    const { facts, dir } = makeProfile({ 'dsh-memoir': { patch: '- insert: [{ id: a, name: a, disabled: true }, { id: b, name: b }]' } })
+    tempDirs.push(dir)
+    writeFileSync(facts.patchPath, '- id: a\n  config: { size: 4 }\n- insert: [{ id: b, name: b, disabled: true }]\n')
+    const gateway = updateGateway(facts, () => ({ code: 0 }))
+    const job = await settle(gateway, gateway.update('dsh-memoir', '1.1.0').jobId)
+    expect(job.plugin?.children?.map(item => item.enabled)).toEqual([false, false])
+  })
+
+  it('does not report a landed update when the writer corrupts the profile patch', async () => {
+    const { facts, dir } = makeProfile({ a: {} })
+    tempDirs.push(dir)
+    const gateway = gatewayFor(facts, args => {
+      if (args[3] === 'add') {
+        writePackageFiles(facts.profileDir, 'a', { version: '2.0.0' })
+        writeFileSync(facts.patchPath, '- id: [broken')
+      }
+      return { code: 0 }
+    }, [])
+    expect((await settle(gateway, gateway.update('a', '2.0.0').jobId)).phase).toBe('error')
+  })
 
   it('operator: keeps the group-nested override when the bundle layer is the only place it survives', async () => {
     // Given a profile whose bundle declares the group entry, and a composition
@@ -2151,6 +2494,19 @@ const REPAIRED_NAME_LAYER = [
 const BACKUP_SENTINEL = '# sentinel: no write may replace this file\n'
 
 describe('CliGateway row-name repair on the update path', () => {
+  it('does not repair a row name when two bundles disagree about the same id', async () => {
+    const { facts, dir } = makeProfile({
+      first: { patch: '- insert: [{ id: shared, name: first }]' },
+      second: { patch: '- insert: [{ id: shared, name: second }]' },
+    })
+    tempDirs.push(dir)
+    const original = '- id: shared\n  name: previous\n  config: { size: 5 }\n'
+    writeFileSync(facts.patchPath, original)
+    const gateway = gatewayFor(facts, () => ({ code: 0 }), [])
+    expect(await gateway.repairProfileRowNames()).toEqual([])
+    expect(readFileSync(facts.patchPath, 'utf8')).toBe(original)
+  })
+
   it('operator: repairs a stale row name while a declared bundle is not installed, and prunes nothing', async () => {
     // Given a CLI-created profile whose bundle list names an official bundle
     const { facts, dir } = makeProfile(
@@ -2341,6 +2697,67 @@ describe('CliGateway orphan pruning on profiles whose bundles are not all instal
 })
 
 describe('CliGateway batch updates', () => {
+  it.each([
+    { migrationFirst: false, fails: false },
+    { migrationFirst: true, fails: false },
+    { migrationFirst: false, fails: true },
+    { migrationFirst: true, fails: true },
+    { migrationFirst: false, fails: false, local: 'link:' },
+    { migrationFirst: true, fails: false, local: 'file:' },
+  ])('plans one migration and the necessary writes for %o', async ({ migrationFirst, fails, local }) => {
+    const { facts, dir } = makeProfile({ [LEGACY_AGGREGATE]: {}, [CURRENT_AGGREGATE]: {} })
+    tempDirs.push(dir)
+    if (local) {
+      writePackageJson(facts.profileDir, { [LEGACY_AGGREGATE]: `${local}../dsh-web-ui-all`, [CURRENT_AGGREGATE]: '1.0.0' }, [LEGACY_AGGREGATE, CURRENT_AGGREGATE])
+    }
+    const calls: string[][] = []
+    const gateway = gatewayFor(facts, args => {
+      if (args[3] === 'remove') removePackage(facts.profileDir, args[4])
+      if (args[3] === 'add') installPackage(facts.profileDir, CURRENT_AGGREGATE, { version: '2.0.0' })
+      if (isDumpConfig(args) && fails) return { code: 1, output: 'migration preflight failed' }
+      return { code: 0 }
+    }, calls)
+    const ids = migrationFirst ? [LEGACY_AGGREGATE, CURRENT_AGGREGATE] : [CURRENT_AGGREGATE, LEGACY_AGGREGATE]
+    const { plugins } = await snapshotGateway(facts, readFileSync(facts.patchPath, 'utf8'))
+    const plans = await planUpdates(plugins, { kind: 'batch', ids }, gateway, async () => ({ version: '2.0.0' }), async () => undefined)
+    const job = await settle(gateway, gateway.updateAll(plans.map(plan => plan.entry)).jobId)
+    expect(job.phase).toBe('done')
+    expect(job.results?.map(row => row.id)).toEqual(ids)
+    expect(calls.filter(args => args[0] === 'plugin').map(args => args.slice(3))).toEqual([
+      ['remove', LEGACY_AGGREGATE], ['add', `${CURRENT_AGGREGATE}@2.0.0`],
+    ])
+    expect(calls.filter(isDumpConfig)).toHaveLength(local ? 2 : 1)
+    expect(readManifest(facts.profileDir).dsh.profile.bundles).toEqual([CURRENT_AGGREGATE])
+    if (fails) {
+      expect(job.results?.map(row => row.phase)).toEqual(['error', 'error'])
+      expect(job.results?.[0].error).toContain('migration preflight failed')
+      expect(job.results?.[1].error).toBe(job.results?.[0].error)
+    } else {
+      expect(job.results?.map(row => row.phase)).toEqual(['done', 'done'])
+      const versions = ids.map(id => local && id === LEGACY_AGGREGATE ? '1.0.0' : '2.0.0')
+      expect(job.results?.map(row => row.landed)).toEqual(versions)
+      expect(plans[migrationFirst ? 0 : 1].update?.targetVersion).toBe(local ? '1.0.0' : '2.0.0')
+    }
+  })
+
+  it('keeps the submitted batch plan and its live status independent of caller edits', async () => {
+    const { facts, dir } = makeProfile({ a: {}, b: {} })
+    tempDirs.push(dir)
+    const calls: string[][] = []
+    const gateway = gatewayFor(facts, args => {
+      if (args[3] === 'add') writePackageFiles(facts.profileDir, 'a', { version: '2.0.0' })
+      return { code: 0 }
+    }, calls)
+    const entry = { kind: 'apply' as const, id: 'a', version: '2.0.0' }
+    const { jobId } = gateway.updateAll([entry])
+    entry.id = 'b'
+    const pending = gateway.status(jobId)!
+    pending.results![0].phase = 'error'
+    const finished = await settle(gateway, jobId)
+    expect(calls.filter(args => args[3] === 'add').map(args => args[4])).toEqual(['a@2.0.0'])
+    expect(finished.results).toEqual([{ id: 'a', targetVersion: '2.0.0', phase: 'done', landed: '2.0.0' }])
+  })
+
   it('operator: applies every row in order and reports each one beside the failure', async () => {
     // Given two outdated plugins, one of which pnpm refuses
     const { facts, dir } = makeProfile({ 'dsh-memoir': { version: '1.0.0' }, 'dsh-weather': { version: '1.0.0' } })

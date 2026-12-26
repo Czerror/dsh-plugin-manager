@@ -55,6 +55,14 @@ function installHandler(fetchManifest: (name: string) => Promise<RegistryVersion
 }
 
 describe('gateway install route', () => {
+  it('rejects registry selectors that are not exact versions', async () => {
+    const { handler, install } = installHandler(async () => ({ version: 'next' }))
+    const captured = response()
+    await handler(request({ spec: 'dsh-memoir' }), captured.res)
+    expect(captured.status()).toBe(502)
+    expect(install).not.toHaveBeenCalled()
+  })
+
   it('operator installing an unversioned package name gets the registry latest pinned (#1759)', async () => {
     // Given the registry's latest for the aggregate, which pnpm's release-age
     // gate would otherwise skip when the spec carries no version

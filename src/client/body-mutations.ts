@@ -16,7 +16,9 @@ interface BodyMutationHub {
 
 const HUB_KEY = Symbol.for('dsh-web.body-mutation-hub')
 const INVALIDATION_ONLY = Symbol.for('dsh-web.body-mutation-invalidation')
-type Subscriber = ((records: MutationRecord[]) => void) & { [INVALIDATION_ONLY]?: true }
+const INVALIDATE_IF = Symbol.for('dsh-web.body-mutation-invalidate-if')
+type Filter = (records: MutationRecord[]) => boolean
+type Subscriber = ((records: MutationRecord[]) => void) & { [INVALIDATION_ONLY]?: true; [INVALIDATE_IF]?: Filter }
 
 function needsRecords(subscribers: Set<(records: MutationRecord[]) => void>): boolean {
   for (const listener of subscribers) {
@@ -26,9 +28,10 @@ function needsRecords(subscribers: Set<(records: MutationRecord[]) => void>): bo
 }
 
 /** Subscribes without retaining records; older hubs ignore the marker until reload. */
-export function subscribeBodyInvalidations(subscriber: () => void): () => void {
+export function subscribeBodyInvalidations(subscriber: () => void, filter?: Filter): () => void {
   const listener: Subscriber = () => { subscriber() }
   listener[INVALIDATION_ONLY] = true
+  listener[INVALIDATE_IF] = filter
   return subscribeBodyMutations(listener)
 }
 
@@ -38,7 +41,8 @@ export function subscribeBodyMutations(subscriber: (records: MutationRecord[]) =
   const registry = globalThis as unknown as Record<symbol, unknown>
   let hub = registry[HUB_KEY] as BodyMutationHub | undefined
   if (hub === undefined) {
-    const subscribers = new Set<(records: MutationRecord[]) => void>()
+    const subscribers = new Set<Subscriber>()
+    const invalidated = new WeakSet<Subscriber>()
     const created: BodyMutationHub = {
       observer: undefined as unknown as MutationObserver,
       subscribers,
@@ -52,6 +56,7 @@ export function subscribeBodyMutations(subscriber: (records: MutationRecord[]) =
       created.pending = []
       for (const listener of [...subscribers]) {
         if (!subscribers.has(listener)) continue
+        if (listener[INVALIDATE_IF] && !invalidated.delete(listener)) continue
         try {
           listener(batch)
         } catch {
@@ -69,7 +74,22 @@ export function subscribeBodyMutations(subscriber: (records: MutationRecord[]) =
       if (needsRecords(subscribers)) {
         for (const record of records) created.pending.push(record)
       }
-      schedule()
+      let changed = false
+      for (const listener of subscribers) {
+        const filter = listener[INVALIDATE_IF]
+        if (!filter) {
+          changed = true
+        } else if (!invalidated.has(listener)) {
+          try {
+            if (!filter(records)) continue
+          } catch {
+            // Fall back to a full invalidation if a filter cannot classify a change.
+          }
+          invalidated.add(listener)
+          changed = true
+        }
+      }
+      if (changed) schedule()
     })
     created.observer.observe(document.body ?? document.documentElement, { childList: true, subtree: true })
     registry[HUB_KEY] = created

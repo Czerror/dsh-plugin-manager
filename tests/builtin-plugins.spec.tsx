@@ -138,6 +138,69 @@ function row(entryId: string): HTMLElement {
 }
 
 describe('built-in plugin rows', () => {
+  it('stops reading the manager after unmount during inventory loading', async () => {
+    const under = deployment({ entries: [COMPUTER_USE] })
+    let finish!: (result: unknown) => void
+    const pending = new Promise<unknown>(resolve => { finish = resolve })
+    vi.spyOn(under.remote.inventory!, 'list').mockReturnValueOnce(pending)
+    const plugins = vi.spyOn(under.remote.manager!, 'listPlugins')
+    const bundles = vi.spyOn(under.remote.manager!, 'listBundles')
+    const view = render(<BuiltinPlugins remote={under.remote} resolveText={resolveText} t={t} />)
+    view.unmount()
+    finish({ entries: [COMPUTER_USE] })
+    await pending
+    expect(plugins).not.toHaveBeenCalled()
+    expect(bundles).not.toHaveBeenCalled()
+  })
+
+  it('does not grant writes from a malformed roster', async () => {
+    const under = deployment({ entries: [COMPUTER_USE], plugins: [{ entryId: 'computer-use', readOnlyReason: null }] })
+    await renderGroup(under)
+    expect(row('computer-use').getAttribute('data-write')).toBe('unknown')
+    expect(switches()[0]?.hasAttribute('disabled')).toBe(true)
+    fireEvent.click(switches()[0]!)
+    expect(under.calls).toHaveLength(0)
+  })
+
+  it('uses the official bundle query slot even when no name filter is selected', async () => {
+    const under = deployment({ entries: [BUNDLE_ROW, COMPUTER_USE] })
+    const query = vi.spyOn(under.remote.manager!, 'listBundles')
+    await renderGroup(under)
+    expect(query).toHaveBeenCalledExactlyOnceWith({})
+    expect(document.querySelector('[data-builtin-unconfirmed]')).toBeNull()
+    expect(switches()).toHaveLength(1)
+  })
+
+  it('keeps a valid inventory usable when one preset is malformed', async () => {
+    const under = deployment({ entries: [], answer: {
+      entries: [COMPUTER_USE],
+      agentPresets: [
+        { id: 'incomplete' },
+        { id: 'bad-title', isDefault: false, rows: [{ ...COMPUTER_USE, meta: { title: { en: 7 } } }] },
+        { id: 'good', isDefault: true, rows: [] },
+      ],
+    } })
+    await renderGroup(under)
+    expect(row('computer-use')).toBeTruthy()
+    expect(document.querySelector('[data-preset-id="good"]')).not.toBeNull()
+    expect(document.querySelector('[data-preset-id="incomplete"]')).toBeNull()
+    expect(document.querySelector('[data-preset-id="bad-title"]')).toBeNull()
+  })
+
+  it('locks the switches while the authoritative inventory is being read back', async () => {
+    const under = deployment({ entries: [COMPUTER_USE] })
+    await renderGroup(under)
+    let finish!: (result: unknown) => void
+    const pending = new Promise<unknown>(resolve => { finish = resolve })
+    const read = vi.spyOn(under.remote.inventory!, 'list').mockReturnValueOnce(pending)
+    fireEvent.click(switches()[0]!)
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(1))
+    fireEvent.click(switches()[0]!)
+    expect(under.calls).toHaveLength(1)
+    finish({ entries: [{ ...COMPUTER_USE, enabled: false }] })
+    await waitFor(() => expect(switches()[0]?.getAttribute('aria-checked')).toBe('false'))
+  })
+
   it('user sees the built-in entries with one switch each, the bundle rows left out', async () => {
     // Given a Loader carrying one bundle's row beside the global ones
     const under = deployment({ entries: [BUNDLE_ROW, COMPUTER_USE, COMPUTER_USE_DRIVER, INVENTORY_ROW] })

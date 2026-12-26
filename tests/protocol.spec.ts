@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   parseFailuresSnapshot,
+  parseGatewayJob,
+  parseFinishedUpdates,
   parseInstallStatus,
   parseInstalledPlugin,
   parsePluginList,
@@ -158,6 +160,23 @@ describe('parseFailuresSnapshot', () => {
 
   it('rejects a bad failure row', () => {
     expect(() => parseFailuresSnapshot({ items: [{ pluginId: 1 }], pluginRoot: '/', safeMode: false })).toThrow(/failure row 0/)
+  })
+})
+
+describe('gateway jobs', () => {
+  it('rejects a vanished, mismatched, failed or unknown job instead of polling it', () => {
+    expect(() => parseGatewayJob({}, 'j')).toThrow(/vanished/)
+    expect(() => parseGatewayJob({ job: { id: 'other', phase: 'done' } }, 'j')).toThrow(/mismatch/)
+    expect(() => parseGatewayJob({ job: { phase: 'error', error: 'refused' } }, 'j')).toThrow('refused')
+    expect(() => parseGatewayJob({ job: { phase: 'queued' } }, 'j')).toThrow(/phase/)
+  })
+
+  it('requires one terminal verdict per requested id without weakening the legacy parser', () => {
+    const row = { id: 'a', phase: 'done' }
+    expect(parseFinishedUpdates([row], ['a'])).toEqual([row])
+    for (const value of [undefined, [], [row, row], [{ id: 'b', phase: 'done' }], [{ ...row, phase: 'pending' }]]) {
+      expect(() => parseFinishedUpdates(value, ['a'])).toThrow(/results/)
+    }
   })
 })
 

@@ -3,16 +3,25 @@
 
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import React from 'react'
 import type { ComponentProps } from 'react'
 import { PluginListToolbar } from '../src/client/PluginListToolbar.tsx'
-import { en, type PluginManagerKey } from '../src/client/locales.ts'
+import { mountPluginListToolbar } from '../src/client/plugin-toolbar-mount.tsx'
+import { createPluginManagerFace } from '../src/client/transport.ts'
+import { IGNORED_UPDATES_STORAGE_KEY, loadIgnoredUpdates, rememberIgnoredUpdate } from '../src/client/ignored-updates.ts'
+import { en, zh, type PluginManagerKey } from '../src/client/locales.ts'
 import type { PluginBatchUpdateResult, PluginUpdateItem, PluginUpdateOutcome } from '../src/core/protocol.ts'
 
 afterEach(() => {
   cleanup()
   localStorage.clear()
+})
+
+it('keeps Chinese and English message parameters in sync', () => {
+  for (const key of Object.keys(zh) as PluginManagerKey[]) {
+    expect(en[key].match(/\{\w+\}/g)?.sort(), key).toEqual(zh[key].match(/\{\w+\}/g)?.sort())
+  }
 })
 
 const t: ComponentProps<typeof PluginListToolbar>['t'] = (key, params) => {
@@ -76,6 +85,76 @@ describe('update toolbar gating', () => {
   })
 })
 
+describe('navigation while an operation is active', () => {
+  it('stops a running gateway batch when the panel leaves and reuses the toolbar without replay', async () => {
+    const page = document.createElement('section')
+    page.setAttribute('data-plugin-panel', '')
+    page.innerHTML = '<div data-plugin-toolbar></div>'
+    document.body.append(page)
+    const lifetime = new AbortController()
+    let poll: AbortSignal | null | undefined
+    const request = vi.fn(async (path: string, options: RequestInit) => {
+      if (path.endsWith('/mode')) return Response.json({ official: false })
+      if (path.endsWith('/check-updates')) return Response.json({ updates: [thirdParty] })
+      if (path.endsWith('/updates')) return Response.json({ jobId: 'active' })
+      if (path.endsWith('/status?job=active')) {
+        poll = options.signal
+        return Response.json({ job: { phase: 'running', current: thirdParty.id } })
+      }
+      throw new Error(`Unexpected request: ${path}`)
+    })
+    vi.stubGlobal('fetch', request)
+    const ctx = { get: () => ({ isLoopback: true }) } as unknown as Parameters<typeof createPluginManagerFace>[0]
+    const manager = createPluginManagerFace(ctx, lifetime.signal)
+    const dispose = mountPluginListToolbar({ props: () => ({ ...manager, t }) })
+    try {
+      const check = await screen.findByRole('button', { name: t('checkUpdates') })
+      fireEvent.click(check)
+      fireEvent.click(await screen.findByRole('button', { name: t('updateAll', { count: '1' }) }))
+      await screen.findByText(t('updatingAll', { name: thirdParty.id, index: '1', total: '1' }))
+      page.remove()
+      await waitFor(() => { expect(poll?.aborted).toBe(true) })
+      await waitFor(async () => { expect((await manager.status()).kind).toBe('idle') })
+      document.body.append(page)
+      expect(await screen.findByRole('button', { name: t('checkUpdates') })).toBe(check)
+      expect(check.hasAttribute('disabled')).toBe(false)
+      expect(document.querySelector('[data-update-panel]')).toBeNull()
+      expect(document.querySelector('[data-update-all]')).toBeNull()
+      expect(request.mock.calls.map(([path]) => path)).toEqual([
+        'api/plugin-manager/mode', 'api/plugin-manager/check-updates',
+        'api/plugin-manager/updates', 'api/plugin-manager/status?job=active',
+      ])
+    } finally {
+      dispose()
+      lifetime.abort()
+      page.remove()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('ignores late results and cleanup after a new visible check starts', async () => {
+    let late!: (items: PluginUpdateItem[]) => void
+    let current!: (items: PluginUpdateItem[]) => void
+    const checkUpdates = vi.fn(() => new Promise<PluginUpdateItem[]>(resolve => { current = resolve }))
+      .mockImplementationOnce(() => new Promise<PluginUpdateItem[]>(resolve => { late = resolve }))
+    const toolbar = (mode: 'visible' | 'hidden') => (
+      <React.Activity mode={mode}><PluginListToolbar {...face({ checkUpdates })} t={t} /></React.Activity>
+    )
+    const { rerender } = render(toolbar('visible'))
+    const check = screen.getByRole('button', { name: t('checkUpdates') })
+    fireEvent.click(check)
+    rerender(toolbar('hidden'))
+    rerender(toolbar('visible'))
+    fireEvent.click(check)
+    expect(checkUpdates).toHaveBeenCalledTimes(2)
+    await act(async () => { late([thirdParty]) })
+    expect(check.hasAttribute('disabled')).toBe(true)
+    expect(listedRows()).toEqual([])
+    await act(async () => { current([]) })
+    expect(screen.getByRole('status').textContent).toBe(t('noUpdates'))
+  })
+})
+
 describe('checking every installed plugin', () => {
   it('user sees the third-party count and only the third-party rows', async () => {
     // Given an installed set with one third-party and one shipped package
@@ -96,11 +175,19 @@ describe('checking every installed plugin', () => {
     renderToolbar(face({ checkUpdates: vi.fn(async () => [official]) }))
 
     // When the user checks for updates
-    fireEvent.click(screen.getByRole('button', { name: t('checkUpdates') }))
+    const check = screen.getByRole('button', { name: t('checkUpdates') })
+    const restart = screen.getByRole('button', { name: t('restartNow') })
+    fireEvent.click(check)
 
     // Then the summary reports the latest version and no bulk action is offered
-    await waitFor(() => { expect(summaryText()).toBe(t('noUpdates')) })
+    expect((await screen.findByText(t('noUpdates'))).closest('[data-update-panel]')).not.toBeNull()
+    expect(check.nextElementSibling).toBe(restart)
+    expect(document.querySelector('[data-update-summary]')).toBeNull()
     expect(document.querySelector('[data-update-all]')).toBeNull()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(document.activeElement).toBe(check)
+    expect(document.querySelector('[data-update-panel]')).toBeNull()
+    expect(Array.from(check.parentElement!.children)).toEqual([check, restart])
   })
 
   it('keeps the result closed if the user dismisses it during a new check', async () => {
@@ -114,13 +201,67 @@ describe('checking every installed plugin', () => {
     fireEvent.click(summary)
 
     fireEvent.click(check)
-    fireEvent.click(summary)
+    expect(screen.getByRole('status').textContent).toBe(t('checking'))
     fireEvent.click(screen.getByRole('button', { name: t('close') }))
     finish([])
 
-    await screen.findByRole('button', { name: t('noUpdates') })
-    expect(summary.getAttribute('aria-expanded')).toBe('false')
+    await waitFor(() => { expect(check.hasAttribute('disabled')).toBe(false) })
+    expect(check.getAttribute('aria-expanded')).toBe('false')
+    expect(document.querySelector('[data-update-summary]')).toBeNull()
     expect(screen.queryByRole('group', { name: t('updatesPanelTitle') })).toBeNull()
+  })
+
+  it('checks only on demand, keeps controls adjacent and does not reopen a dismissed failure', async () => {
+    let reject!: (error: Error) => void
+    const checkUpdates = vi.fn(() => new Promise<PluginUpdateItem[]>((_, fail) => { reject = fail }))
+    renderToolbar(face({ checkUpdates }))
+    const check = screen.getByRole('button', { name: t('checkUpdates') })
+    const restart = screen.getByRole('button', { name: t('restartNow') })
+    expect(checkUpdates).not.toHaveBeenCalled()
+    fireEvent.click(check)
+    fireEvent.click(check)
+    expect(check.textContent).toBe(t('checkUpdates'))
+    expect(check.nextElementSibling).toBe(restart)
+    expect(screen.getByRole('status').textContent).toBe(t('checking'))
+    fireEvent.click(screen.getByRole('button', { name: t('close') }))
+    reject(new Error('offline'))
+    await waitFor(() => { expect(check.hasAttribute('disabled')).toBe(false) })
+    expect(Array.from(check.parentElement!.children)).toEqual([check, restart])
+    expect(checkUpdates).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows the replacement package and exact DSH range before updating', async () => {
+    const migration: PluginUpdateItem = {
+      ...thirdParty, kind: 'migrate', target: 'new-package', targetVersion: '1.2.3', latest: '1.2.3',
+      compatible: false, hostVersion: '3.0.0', requiresDsh: '^1.0.0 || ^2.0.0',
+    }
+    renderToolbar(face({ checkUpdates: async () => [migration] }))
+    fireEvent.click(screen.getByRole('button', { name: t('checkUpdates') }))
+    await waitFor(() => { expect(listedRows()).toEqual([thirdParty.id]) })
+    const row = document.querySelector('[data-update-row]')!.textContent
+    expect(row).toContain('new-package@1.2.3')
+    expect(row).toContain('^1.0.0 || ^2.0.0')
+    expect(row).not.toContain('>= ^')
+    expect(row).not.toContain('upgrade DSH')
+  })
+
+  it('shares ignore rules across roots, merges a later change and rechecks storage before submitting', async () => {
+    const second = { ...thirdParty, id: 'b' }
+    const last = { ...thirdParty, id: 'c' }
+    const updateAll = vi.fn(async () => batch([]))
+    renderToolbar(face({ checkUpdates: async () => [thirdParty, second, last], updateAll }))
+    fireEvent.click(screen.getByRole('button', { name: t('checkUpdates') }))
+    await waitFor(() => { expect(listedRows()).toHaveLength(3) })
+    act(() => { rememberIgnoredUpdate([], thirdParty) })
+    await waitFor(() => { expect(listedRows()).toEqual(['b', 'c']) })
+    fireEvent.click(document.querySelector('[data-update-ignore="b"]')!)
+    expect(loadIgnoredUpdates().map(rule => rule.id)).toEqual([thirdParty.id, 'b'])
+    localStorage.setItem(IGNORED_UPDATES_STORAGE_KEY, JSON.stringify([...loadIgnoredUpdates(), { id: last.id, version: last.latest }]))
+    fireEvent.click(document.querySelector('[data-update-all]')!)
+    expect(updateAll).not.toHaveBeenCalled()
+    localStorage.clear()
+    act(() => { window.dispatchEvent(new StorageEvent('storage', { key: null })) })
+    await waitFor(() => { expect(listedRows()).toHaveLength(3) })
   })
 
   it('user sees the host reason when a check fails', async () => {
@@ -141,6 +282,62 @@ describe('checking every installed plugin', () => {
 })
 
 describe('updating every third-party plugin', () => {
+  it('retries a refused migration only on demand and retires the matching direct offer on success', async () => {
+    const migration: PluginUpdateItem = {
+      ...thirdParty, id: 'legacy', kind: 'migrate', target: thirdParty.id, targetVersion: thirdParty.latest,
+    }
+    const updateAll = vi.fn(async (_ids: string[]) => batch([applied(migration.id, migration.latest)]))
+      .mockResolvedValueOnce(batch([], [refused(migration.id, 'retry later')]))
+    renderToolbar(face({ checkUpdates: async () => [thirdParty, migration], updateAll }))
+    fireEvent.click(screen.getByRole('button', { name: t('checkUpdates') }))
+    const button = await screen.findByRole('button', { name: t('updateAll', { count: '1' }) })
+    fireEvent.click(button)
+    await screen.findByText(t('updateFailedRow', { reason: 'retry later' }))
+    expect(listedRows()).toContain(migration.id)
+    expect(updateAll).toHaveBeenCalledTimes(1)
+    fireEvent.click(button)
+    await waitFor(() => { expect(listedRows()).toEqual([]) })
+    expect(updateAll.mock.calls.map(([ids]) => ids)).toEqual([['legacy'], ['legacy']])
+    expect(document.querySelector('[data-update-all]')).toBeNull()
+  })
+
+  it.each([
+    { latest: '2.0.0', landed: thirdParty.latest, compatible: false },
+    { latest: thirdParty.latest, landed: thirdParty.current, compatible: true },
+  ])('keeps an uninstalled target release visible ($latest, landed $landed)', async ({ latest, landed, compatible }) => {
+    const migration: PluginUpdateItem = {
+      ...thirdParty, id: 'legacy', kind: 'migrate', target: thirdParty.id, targetVersion: thirdParty.latest,
+    }
+    renderToolbar(face({
+      checkUpdates: async () => [migration, { ...thirdParty, latest, compatible }],
+      updateAll: async () => batch([applied(migration.id, landed)]),
+    }))
+    fireEvent.click(screen.getByRole('button', { name: t('checkUpdates') }))
+    fireEvent.click(await screen.findByRole('button', { name: t('updateAll', { count: '1' }) }))
+    await waitFor(() => { expect(listedRows()).toEqual([thirdParty.id]) })
+    expect(document.querySelector('[data-update-row]')?.textContent).toContain(latest)
+  })
+
+  it('reports one-based batch progress in the panel without moving the restart button', async () => {
+    let finish!: (result: PluginBatchUpdateResult) => void
+    renderToolbar(face({
+      checkUpdates: async () => [thirdParty],
+      updateAll: (ids, onRow) => {
+        onRow?.({ id: ids[0], index: 1, total: ids.length })
+        return new Promise(resolve => { finish = resolve })
+      },
+    }))
+    const check = screen.getByRole('button', { name: t('checkUpdates') })
+    fireEvent.click(check)
+    fireEvent.click(await screen.findByRole('button', { name: t('updateAll', { count: '1' }) }))
+    const status = screen.getByRole('status')
+    expect(status.closest('[data-update-panel]')).not.toBeNull()
+    expect(status.textContent).toBe(t('updatingAll', { name: thirdParty.id, index: '1', total: '1' }))
+    expect(check.nextElementSibling).toBe(document.querySelector('[data-update-restart]'))
+    await act(async () => { finish(batch([applied(thirdParty.id, thirdParty.latest)])) })
+    expect(screen.queryByRole('status')).toBeNull()
+  })
+
   it('closes and reopens the result without retrying or forgetting a refused update', async () => {
     const updateAll = vi.fn(async () => batch([], [refused(thirdParty.id, 'incompatible version')]))
     renderToolbar(face({ checkUpdates: async () => [thirdParty], updateAll }))
@@ -199,7 +396,7 @@ describe('updating every third-party plugin', () => {
     expect(document.querySelector('[data-ignored-update-row="dsh-usage"]')?.textContent).toContain('0.9.2')
     expect(JSON.parse(localStorage.getItem('dsh.plugin-manager.ignored-updates.v1') ?? '[]')).toEqual([{ id: 'dsh-usage', version: '0.9.2' }])
     fireEvent.click(document.querySelector('[data-update-all]') as HTMLElement)
-    await waitFor(() => { expect(updateAll).toHaveBeenCalledWith(['dsh-weather'], expect.anything()) })
+    await waitFor(() => { expect(updateAll).toHaveBeenCalledWith(['dsh-weather'], expect.any(Function), expect.any(AbortSignal)) })
     expect(updateAll.mock.calls[0]?.[0]).toEqual(['dsh-weather'])
 
     await waitFor(() => { expect(document.querySelector('[data-update-restart]')?.getAttribute('data-restart-pending')).toBe('1') })

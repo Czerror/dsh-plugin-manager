@@ -6,18 +6,14 @@ import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import {
   readChangeResult,
-  readRemoteAnswer,
-  selectBuiltinEntries,
   type AgentPreset,
   type AgentPresetRow,
   type BuiltinRow,
-  type BundleFacts,
   type DisplayText,
-  type PluginFacts,
-  type PluginInventory,
   type WriteState,
 } from '../core/builtin.ts'
-import type { ManagerFace, RemoteSnapshot } from './native-faces.ts'
+import { readGroup, type GroupState } from './builtin-group.ts'
+import type { RemoteSnapshot } from './native-faces.ts'
 import css from './plugin-manager.module.css'
 
 export interface BuiltinPluginsInjected {
@@ -28,18 +24,6 @@ export interface BuiltinPluginsInjected {
 export type BuiltinPluginsProps =
   & PropsLocale<'settings.pluginManager'>
   & BuiltinPluginsInjected
-
-type GroupState =
-  | { readonly kind: 'loading' }
-  | { readonly kind: 'unavailable' }
-  | { readonly kind: 'failed'; readonly code: string }
-  | {
-    readonly kind: 'ready'
-    readonly rows: readonly BuiltinRow[]
-    readonly allRows: readonly BuiltinRow[]
-    readonly presets: readonly AgentPreset[]
-    readonly bundles: 'confirmed' | 'unconfirmed'
-  }
 
 interface Notice {
   readonly tone: 'error' | 'note'
@@ -116,69 +100,28 @@ function presetEnabledCount(preset: AgentPreset): number {
   return preset.rows.filter(row => row.enabled === true).length
 }
 
-// An unread manager row is locked, never assumed writable.
-async function readList<T>(read: () => Promise<unknown>): Promise<T | undefined> {
-  try {
-    const answer = readRemoteAnswer<T>(await read())
-    if (!answer.ok) return undefined
-    return Array.isArray(answer.value) ? answer.value as T : undefined
-  } catch (error) {
-    warnFailure('built-in group list read failed', error)
-    return undefined
-  }
-}
-
-// A malformed inventory answer is a failure, not an empty snapshot.
-function isInventory(value: unknown): value is PluginInventory {
-  return typeof value === 'object'
-    && value !== null
-    && Array.isArray((value as { entries?: unknown }).entries)
-}
-
-async function readGroup(remote: RemoteSnapshot): Promise<GroupState> {
-  const inventoryFace = remote.inventory
-  if (inventoryFace === null) return { kind: 'unavailable' }
-  try {
-    const answer = readRemoteAnswer<PluginInventory>(await inventoryFace.list())
-    if (!answer.ok) return { kind: 'failed', code: answer.code ?? FALLBACK_CODE }
-    if (!isInventory(answer.value)) return { kind: 'failed', code: FALLBACK_CODE }
-    const inventory = answer.value
-    const manager: ManagerFace | null = remote.manager
-    const [plugins, bundles] = await Promise.all([
-      manager === null ? Promise.resolve(undefined) : readList<readonly PluginFacts[]>(() => manager.listPlugins()),
-      manager === null ? Promise.resolve(undefined) : readList<readonly BundleFacts[]>(() => manager.listBundles()),
-    ])
-    const selection = selectBuiltinEntries(inventory, bundles, plugins)
-    return {
-      kind: 'ready',
-      rows: selection.rows,
-      allRows: selection.allRows,
-      bundles: selection.bundles,
-      presets: Array.isArray(inventory.agentPresets) ? inventory.agentPresets : [],
-    }
-  } catch (error) {
-    // Guard the whole read so a malformed snapshot settles instead of leaving the effect pending.
-    warnFailure('built-in group read failed', error)
-    return { kind: 'failed', code: FALLBACK_CODE }
-  }
-}
-
 export function BuiltinPlugins(props: BuiltinPluginsProps) {
   const { t, remote, resolveText } = props
   const [state, setState] = useState<GroupState>({ kind: 'loading' })
   const [reload, setReload] = useState(0)
   const [pending, setPending] = useState<{ entryId: string; enabled: boolean } | undefined>(undefined)
   // A synchronous guard prevents two activations in one frame.
-  const writingRef = useRef(false)
+  const writingRef = useRef<'idle' | 'writing' | 'refreshing'>('idle')
   const [notice, setNotice] = useState<Notice | undefined>(undefined)
 
   // Keep current rows until the re-read lands so a toggle does not collapse the list.
   useEffect(() => {
-    let live = true
-    void readGroup(remote).then(state => {
-      if (live) setState(state)
+    const controller = new AbortController()
+    const unlockAfterRead = writingRef.current === 'refreshing'
+    void readGroup(remote, controller.signal).then(next => {
+      if (controller.signal.aborted) return
+      setState(next)
+      if (unlockAfterRead) {
+        writingRef.current = 'idle'
+        setPending(undefined)
+      }
     })
-    return () => { live = false }
+    return () => controller.abort()
   }, [remote, reload])
 
   const [scope, setScope] = useState<'default' | 'all'>('default')
@@ -218,8 +161,8 @@ export function BuiltinPlugins(props: BuiltinPluginsProps) {
   // Re-read after every write so the switch reflects the Loader, not the click.
   const toggle = (row: BuiltinRow, next: boolean): void => {
     const manager = remote.manager
-    if (manager === null || row.write !== 'writable' || writingRef.current) return
-    writingRef.current = true
+    if (manager === null || row.write !== 'writable' || writingRef.current !== 'idle') return
+    writingRef.current = 'writing'
     setPending({ entryId: row.entryId, enabled: next })
     setNotice(undefined)
     void (async () => {
@@ -230,9 +173,9 @@ export function BuiltinPlugins(props: BuiltinPluginsProps) {
         warnFailure('built-in group write failed', error)
         outcome = { ok: false as const, code: FALLBACK_CODE }
       }
-      writingRef.current = false
-      setPending(undefined)
       if (!outcome.ok) {
+        writingRef.current = 'idle'
+        setPending(undefined)
         setNotice({
           tone: 'error',
           text: t(next ? 'builtinFailedEnable' : 'builtinFailedDisable', { reason: refusalText(outcome.code, t) }),
@@ -245,6 +188,7 @@ export function BuiltinPlugins(props: BuiltinPluginsProps) {
         : outcome.application === 'overridden'
           ? { tone: 'note', text: t('builtinOverridden', { name: rowTitle(row, resolveText) }) }
           : undefined)
+      writingRef.current = 'refreshing'
       setReload(token => token + 1)
     })()
   }

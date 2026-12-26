@@ -2,16 +2,18 @@
 
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import React from 'react'
 import type { ComponentProps } from 'react'
 import { PluginUpdatePatch, type PluginUpdatePatchInjected, type PluginPageSubject } from '../src/client/PluginUpdatePatch.tsx'
+import { rememberIgnoredUpdate } from '../src/client/ignored-updates.ts'
 import { en, type PluginManagerKey } from '../src/client/locales.ts'
-import type { InstallProgressItem, PluginUpdateItem, PluginUpdateResult } from '../src/core/protocol.ts'
+import { JOB_WAIT_MS, type InstallProgressItem, type PluginUpdateItem, type PluginUpdateResult } from '../src/core/protocol.ts'
 
 afterEach(() => {
   cleanup()
   localStorage.clear()
+  vi.useRealTimers()
 })
 
 const t: ComponentProps<typeof PluginUpdatePatch>['t'] = (key, params) => {
@@ -117,6 +119,37 @@ describe('update patch placement', () => {
 })
 
 describe('update check', () => {
+  it('discards both a resolved offer and a late response when the bundle changes', async () => {
+    let finish!: (items: PluginUpdateItem[]) => void
+    const checkUpdates = vi.fn((_signal?: AbortSignal) => new Promise<PluginUpdateItem[]>(resolve => { finish = resolve }))
+      .mockResolvedValueOnce([updateItem])
+    const injected = face({ checkUpdates }) as ComponentProps<typeof PluginUpdatePatch>
+    const page = (name: string) => (
+      <PluginUpdatePatch {...injected} t={t} subject={{ kind: 'bundle', pkg: { name, installed: true, enabled: true, rows: [] } }} />
+    )
+    const { rerender } = render(page(updateItem.id))
+    fireEvent.click(screen.getByRole('button', { name: t('checkUpdates') }))
+    await screen.findByRole('button', { name: t('update') })
+    fireEvent.click(screen.getByRole('button', { name: t('checkUpdates') }))
+    rerender(page('another-bundle'))
+    expect(checkUpdates.mock.calls[1][0]?.aborted).toBe(true)
+    expect(document.querySelector('[data-update-latest]')).toBeNull()
+    await act(async () => { finish([updateItem]) })
+    expect(screen.queryByRole('button', { name: t('update') })).toBeNull()
+    expect(checkUpdates).toHaveBeenCalledTimes(2)
+  })
+
+  it('names the migration target and follows ignore changes made elsewhere', async () => {
+    const item: PluginUpdateItem = { ...updateItem, kind: 'migrate', target: 'new-package', targetVersion: updateItem.latest }
+    const section = renderPatch(face({ checkUpdates: async () => [item] }))
+    fireEvent.click(screen.getByRole('button', { name: t('checkUpdates') }))
+    await screen.findByRole('button', { name: t('update') })
+    expect(section.textContent).toContain('new-package@0.5.0')
+    act(() => { rememberIgnoredUpdate([], item) })
+    expect(screen.queryByRole('button', { name: t('update') })).toBeNull()
+    expect(screen.getByRole('button', { name: t('restoreUpdate') })).toBeTruthy()
+  })
+
   it('user is shown the latest version once the registry reports a newer release', async () => {
     // Given a bundle whose registry source serves a newer version
     renderPatch(face({ checkUpdates: async () => [updateItem] }))
@@ -328,6 +361,81 @@ describe('update progress bar', () => {
     if (bar === null) throw new Error('the progress row rendered no bar')
     return bar
   }
+
+  it('never polls idle checks and stops tracking on failure, subject change and unmount', async () => {
+    vi.useFakeTimers()
+    const status = vi.fn(async (): Promise<InstallProgressItem> => ({ kind: 'update', stage: 'extract' }))
+    const checkUpdates = vi.fn(async () => [updateItem])
+    let fail!: (error: Error) => void
+    const update = vi.fn((_id: string, _signal?: AbortSignal) => new Promise<PluginUpdateResult>((_, reject) => { fail = reject }))
+    const injected = face({ checkUpdates, status, update }) as ComponentProps<typeof PluginUpdatePatch>
+    const page = <PluginUpdatePatch {...injected} t={t} subject={bundlePage()} />
+    const { rerender, unmount } = render(page)
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+    await advance(60000)
+    expect(checkUpdates).not.toHaveBeenCalled()
+    expect(status).not.toHaveBeenCalled()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: t('checkUpdates') })) })
+    await advance(60000)
+    expect(status).not.toHaveBeenCalled()
+    const button = updateAction()
+    fireEvent.click(button)
+    fireEvent.click(button)
+    await advance(100)
+    expect(screen.getByRole('status').textContent).toBe(t('extracting'))
+    await act(async () => { fail(new Error('stopped')) })
+    await advance(60000)
+    expect(update).toHaveBeenCalledTimes(1)
+    expect(status).toHaveBeenCalledTimes(1)
+    fireEvent.click(updateAction())
+    rerender(<PluginUpdatePatch {...injected} t={t} subject={{ kind: 'item', id: 'other' }} />)
+    expect(update.mock.calls[1][1]?.aborted).toBe(true)
+    await advance(1000)
+    expect(status).toHaveBeenCalledTimes(1)
+    rerender(page)
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: t('checkUpdates') })) })
+    fireEvent.click(updateAction())
+    unmount()
+    expect(update.mock.calls[2][1]?.aborted).toBe(true)
+    await advance(1000)
+    expect(status).toHaveBeenCalledTimes(1)
+    expect(checkUpdates).toHaveBeenCalledTimes(2)
+    expect(update).toHaveBeenCalledTimes(3)
+  })
+
+  it('does not start another status request when the last poll returns after success', async () => {
+    vi.useFakeTimers()
+    let finish!: (result: PluginUpdateResult) => void
+    let reply!: (result: InstallProgressItem) => void
+    const status = vi.fn((_signal?: AbortSignal) => new Promise<InstallProgressItem>(resolve => { reply = resolve }))
+    renderPatch(face({
+      checkUpdates: async () => [updateItem],
+      update: () => new Promise(resolve => { finish = resolve }),
+      status,
+    }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: t('checkUpdates') })) })
+    fireEvent.click(updateAction())
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(status).toHaveBeenCalledTimes(1)
+    await act(async () => { finish(landed(updateItem.latest)) })
+    expect(status.mock.calls[0][0]?.aborted).toBe(true)
+    await act(async () => { reply({ kind: 'update', stage: 'write' }) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(status).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('status')).toBeNull()
+  })
+
+  it('bounds status tracking even if the write never settles', async () => {
+    vi.useFakeTimers()
+    const status = vi.fn(async (): Promise<InstallProgressItem> => ({ kind: 'update', stage: 'download' }))
+    renderPatch(face({ checkUpdates: async () => [updateItem], update: () => new Promise(() => {}), status }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: t('checkUpdates') })) })
+    fireEvent.click(updateAction())
+    await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+    vi.setSystemTime(Date.now() + JOB_WAIT_MS)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(status).toHaveBeenCalledTimes(1)
+  })
 
   it('user sees a determinate bar as one scaled fraction, with no width written inline', async () => {
     // Given an update in flight whose host reports 42 percent

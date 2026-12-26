@@ -8,6 +8,7 @@ export interface DshVersion {
 
 const VERSION_PATTERN = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/
 
+/** @deprecated Legacy source API for plain and prerelease versions. Use semver on the host for registry decisions. */
 export function parseDshVersion(value: string): DshVersion | undefined {
   const match = VERSION_PATTERN.exec(value.trim())
   if (match === null) return undefined
@@ -21,6 +22,7 @@ export function parseDshVersion(value: string): DshVersion | undefined {
   }
 }
 
+/** @deprecated Kept for source consumers of parseDshVersion; not a full semver comparator. */
 export function compareVersions(left: string, right: string): number | undefined {
   const a = parseDshVersion(left)
   const b = parseDshVersion(right)
@@ -42,15 +44,8 @@ function comparePrerelease(left: readonly (number | string)[], right: readonly (
     const b = right[index]
     if (a === undefined) return -1
     if (b === undefined) return 1
-    if (typeof a === 'number' && typeof b === 'number') {
-      if (a !== b) return a < b ? -1 : 1
-    } else if (typeof a === 'number') {
-      return -1
-    } else if (typeof b === 'number') {
-      return 1
-    } else if (a !== b) {
-      return a < b ? -1 : 1
-    }
+    if (typeof a !== typeof b) return typeof a === 'number' ? -1 : 1
+    if (a !== b) return a < b ? -1 : 1
   }
   return 0
 }
